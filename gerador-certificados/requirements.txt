@@ -1,0 +1,32 @@
+# Dependências de execução do gerador de certificados
+# Instalação:  python -m pip install -r requirements.txt
+#
+# O smoke test (python -m tests.smoke_test) roda com a biblioteca padrão do
+# Python e estas mesmas dependências — por isso não existe um bloco de
+# dependências só de desenvolvimento.
+
+# PyMuPDF (import pymupdf) substituiu o reportlab e o pypdfium2.
+# Motivo: os templates são PDFs e os certificados também são PDFs.
+# O PyMuPDF já entrega, num único pacote com wheels para Python 3.13:
+#   - leitura das dimensões da página em PONTOS (page.rect);
+#   - rasterização para preview (page.get_pixmap);
+#   - escrita de texto com posicionamento e fonte exata, sem precisar
+#     converter pontos -> pixels nem recalcular DPI;
+#   - nenhum binário externo (diferente do pdf2image/poppler).
+pymupdf>=1.25
+
+# Manipulação de imagens e composição dos certificados
+pillow>=10.0.0
+
+# Leitura e tratamento da planilha exportada do Google Forms.
+# O mínimo é 2.2 porque o tratamento de dados e a contagem de presença usam
+# as APIs de `groupby`/`agg` estabilizadas nessa versão.
+pandas>=2.2
+
+# Leitura de planilhas .xlsx (o botão "Carregar planilha" do programa aceita
+# CSV e Excel). O pandas não traz um leitor de Excel na instalação padrão:
+# sem esta dependência, abrir um .xlsx falha com ImportError.
+openpyxl>=3.1
+
+# Tema moderno para o Tkinter (Sun Valley theme) melhorando a UI/UX da ferramenta.
+sv_ttk>=2.6

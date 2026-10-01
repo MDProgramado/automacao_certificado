@@ -1,0 +1,51 @@
+{
+  "versao": 2,
+  "blocos": {
+    "corpo": {
+      "tipo": "paragrafo",
+      "retangulo": [
+        224.1,
+        375.9,
+        966.2,
+        549.6
+      ],
+      "texto": "Certificamos que {nome} participou da mesa redonda '{palestra}', promovida pelo projeto {projeto}, realizada em formato online no dia {data_evento}, com uma carga horária total de {carga_horaria}.",
+      "fonte": "tiro",
+      "tamanho": 26.0,
+      "cor": "#64225A",
+      "alinhamento": "justify",
+      "espacamento_linhas": 1.3
+    },
+    "local_data": {
+      "tipo": "paragrafo",
+      "retangulo": [
+        377.3,
+        587.4,
+        812.9,
+        629.2
+      ],
+      "texto": "{cidade}, {data_emissao}",
+      "fonte": "tiro",
+      "tamanho": 19.4,
+      "cor": "#64225A",
+      "alinhamento": "center",
+      "espacamento_linhas": 1.3
+    },
+    "coordenador": {
+      "tipo": "paragrafo",
+      "retangulo": [
+        297.0,
+        680.0,
+        887.3,
+        721.8
+      ],
+      "texto": "{coordenador} - {cargo_coordenador}",
+      "fonte": "tiro",
+      "tamanho": 19.4,
+      "cor": "#64225A",
+      "alinhamento": "center",
+      "espacamento_linhas": 1.3
+    }
+  },
+  "dpi_aproximado": 96
+}
