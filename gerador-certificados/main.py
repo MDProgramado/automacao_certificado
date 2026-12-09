@@ -34,9 +34,9 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 from src import armazenamento  # noqa: E402 - import após o ajuste do caminho
 
-# A raiz do projeto: a pasta que contém `main.py`. Serve ao `import` de `src`,
-# para o programa funcionar independente do diretório atual.
-RAIZ_PROJETO = Path(__file__).resolve().parent
+# Nenhum caminho de arquivo é calculado a partir de `__file__` aqui: o ajuste
+# acima só serve ao `import` de `src` em desenvolvimento. Recursos empacotados
+# e dados do usuário vêm de `src.caminhos` (recurso / dados_usuario).
 
 # Nível de log padrão; `GERADOR_DEBUG=1` sobe para DEBUG.
 NIVEL_PADRAO = logging.INFO
