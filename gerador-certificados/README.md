@@ -77,9 +77,10 @@ Já foi usado em produção para gerar certificados reais das paradas do EQD.
    / e-mail inválido / duplicado), com correção na hora. Há também a
    pré-visualização de 1 ou 5 certificados e o editor visual de campos.
 6. **Organiza cada execução**: cada lote vai para
-   `saida/AAAA-MM-DD_HHMM_<evento>/`; gerar de novo na mesma pasta substitui
-   o arquivo, e o sufixo `_2` só aparece para duas pessoas diferentes com o
-   mesmo nome no mesmo lote.
+   `saida/AAAA-MM-DD_HHMM_<evento>/`; um segundo lote no mesmo minuto vai
+   para `..._2/` (nunca mistura PDFs nem o `send_log.csv` de dois lotes). Dentro
+   do lote, o sufixo `_2` no arquivo só aparece para duas pessoas diferentes
+   com o mesmo nome.
 7. **Envia por e-mail (opcional)**: um e-mail por pessoa, com o PDF anexado,
    pela API do Gmail da conta autorizada no computador — com teste para si
    mesmo, confirmação, registro `send_log.csv` e retomada.
@@ -285,7 +286,11 @@ Dois schemas de metadados, ambos salvos em `.json` ao lado do PDF:
 - **Barra de progresso + log por nível** (`ℹ ✓ ⚠ ✗` com cores), alimentado
   pela fila de eventos.
 - **Cancelamento seguro**: a exceção chega ao worker, o certificado em
-  andamento termina, os já gravados ficam em `saida/`.
+  andamento termina, os já gravados ficam na pasta da execução — com
+  `lista_envio.csv`, então o lote parcial também pode ser enviado.
+- **Uma tarefa de PDF por vez** (`src/trava_pdf.py`): o PyMuPDF não aceita
+  duas threads; prévia, miniatura, otimização, análise e geração dividem uma
+  trava (a geração a solta entre um certificado e outro).
 - **Idempotência**: nunca sobrescreve — sufixo `_2`, `_3`... — então rodar o
   lote duas vezes não apaga o primeiro.
 - **Saída otimizada**: `save(garbage=3, deflate=True)`; nomes sanitizados
@@ -356,7 +361,7 @@ nomes e e-mails dos testes são fictícios.
 | `tests/test_gerador.py` | pares (participante, caminho), pasta por execução, sobrescrita |
 | `tests/test_marcadores.py` | modelo sintético com fundo colorido: detecção de marcadores (inclusive quebrados), negrito inline, nenhum `[` na saída, pixels do fundo intactos, nome longo reduzido até o piso de 70% |
 | `tests/test_revisao.py` | e-mail válido, padronização opcional, duplicados avisados, recorte da frase, `otimizar_modelo` |
-| `tests/test_envio.py` | Gmail **falso** (sem rede): MIME com anexo e acentos, retomada pelo log, 429/5xx, erro permanente, cancelamento, limite diário, token, escopo único |
+| `tests/test_envio.py` | Gmail **falso** (sem rede): MIME com anexo e acentos, retomada pelo log, o que repetir e o que fica "incerto", erro permanente, cancelamento, limite em 24 h e limite do Gmail, token, escopo único |
 | `tests/manual_*.py` | verificações que abrem janelas ou imprimem demonstrações (`python -m tests.manual_gui_revisao`, etc.) |
 
 ---
@@ -606,14 +611,24 @@ Google: myaccount.google.com › Segurança › Apps com acesso à conta.
   falharam.
 - `lista_envio.csv` (nome, e-mail, palestra, arquivo) também fica na pasta
   da execução, para retomar o envio em outro dia sem gerar de novo.
-- Pausa configurável entre e-mails (padrão 1 s); em HTTP 429 ou 5xx, novas
-  tentativas com espera crescente (2, 4, 8, 16 s...). **Cancelar** para
-  depois do e-mail em andamento, e o log fica consistente.
-- **Limite diário.** Uma conta Gmail comum aceita cerca de **500
-  destinatários por dia**. O programa soma os envios do dia (de todas as
-  execuções) e **para sozinho em 400**, avisando já na confirmação. O
-  resto fica pendente: no dia seguinte, abra a mesma execução e clique em
-  Enviar — o `send_log.csv` pula quem já recebeu.
+- Pausa configurável entre e-mails (padrão 1 s). **Cancelar** para depois
+  do e-mail em andamento, e o log fica consistente.
+- **Nova tentativa só quando é seguro.** Se o Gmail certamente recusou o
+  pedido (HTTP 429, 403 de ritmo, sem internet antes de conectar), o
+  programa espera (2, 4, 8, 16 s..., ou o tempo que o Gmail pedir) e tenta
+  de novo. Se a resposta não voltou (HTTP 5xx, tempo esgotado, conexão caída
+  no meio), o e-mail **pode ter saído**: ele fica como **`incerto`** no
+  `send_log.csv` e **não é reenviado sozinho** — nem na retomada. Confira a
+  pasta "Enviados" do Gmail; ao clicar em Enviar, o programa pergunta se deve
+  incluir os incertos.
+- **Limite em 24 horas.** Uma conta Gmail comum aceita cerca de **500
+  destinatários em 24 horas corridas** (não por dia do calendário). O
+  programa guarda o horário de cada envio (de todas as execuções) e **para
+  sozinho em 400 nas últimas 24 h**, avisando já na confirmação e dizendo a
+  partir de quando volta a caber. Se o próprio Gmail avisar que a conta
+  chegou ao limite, o lote também para, sem marcar ninguém como erro. O
+  resto fica pendente: depois, abra a mesma execução e clique em Enviar — o
+  `send_log.csv` pula quem já recebeu.
 - Pessoas sem e-mail não são enviadas; e-mails corrigidos na conferência
   antes de gerar são os usados no envio.
 
@@ -701,7 +716,7 @@ Listar limitações com clareza faz parte do projeto:
 - O modelo PDF **não é redesenhado**: os certificados são cópias com texto
   por cima (e máscara). Mudar o desenho exige editar o PDF de origem.
 - Sem QR code nem assinatura criptográfica — a assinatura é uma imagem.
-- O envio usa a cota da conta Gmail (~500/dia); o programa para em 400.
+- O envio usa a cota da conta Gmail (~500 em 24 h); o programa para em 400.
   O modo Teste do Google Cloud exige reautorizar a cada 7 dias.
 - A planilha é lida inteira na memória; dezenas de milhares de linhas podem
   ficar lentas.

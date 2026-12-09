@@ -100,6 +100,7 @@ from .armazenamento import obter_pasta_dados, obter_pasta_fontes, obter_pasta_sa
 from .caminhos import dados_usuario
 from . import marcadores
 from .dados import Participante
+from .trava_pdf import TRAVA_PDF
 from .templates import (
     EXTENSOES_FONTE,
     FONTES_INTERNAS_PYMUPDF,
@@ -1634,18 +1635,32 @@ def nome_pasta_execucao(config: ConfiguracaoGeracao, agora: datetime | None = No
 
 def criar_pasta_execucao(config: ConfiguracaoGeracao, agora: datetime | None = None) -> Path:
     """
-    Cria (ou reaproveita) a pasta da execução dentro da pasta de saída.
+    Cria uma pasta NOVA para a execução dentro da pasta de saída.
+
+    Dois lotes do mesmo evento no mesmo minuto não dividem a pasta: o
+    segundo vai para `..._2`, `..._3`... Reaproveitar misturaria os PDFs e,
+    pior, o `send_log.csv` do primeiro lote faria o envio do segundo pular
+    quem já recebeu o certificado anterior.
 
     Args:
         config: Configuração do lote.
         agora: Momento da execução; padrão = agora.
 
     Returns:
-        Path: Caminho absoluto da pasta, já existente.
+        Path: Caminho absoluto da pasta, recém-criada e vazia.
     """
-    pasta = _resolver_pasta_saida(config.pasta_saida) / nome_pasta_execucao(config, agora)
-    pasta.mkdir(parents=True, exist_ok=True)
-    return pasta
+    raiz = _resolver_pasta_saida(config.pasta_saida)
+    raiz.mkdir(parents=True, exist_ok=True)
+    nome = nome_pasta_execucao(config, agora)
+    pasta = raiz / nome
+    sufixo = 2
+    while True:
+        try:
+            pasta.mkdir()
+            return pasta
+        except FileExistsError:
+            pasta = raiz / f"{nome}_{sufixo}"
+            sufixo += 1
 
 
 def _resolver_para_escrita(
@@ -1959,15 +1974,19 @@ def gerar_certificados(
     # Estilos herdados do PDF original: detectados uma vez para o lote inteiro,
     # e não por participante. Só os blocos que omitem `fonte`/`cor` custam uma
     # varredura do template.
-    estilos = _preparar_cache_estilo(modelo) if modelo.versao == 2 else {}
+    with TRAVA_PDF:
+        estilos = _preparar_cache_estilo(modelo) if modelo.versao == 2 else {}
 
     for indice, participante in enumerate(lista, start=1):
         nome = _limpar_texto(getattr(participante, "nome", "")) or "(sem nome)"
 
         try:
-            caminho = gerar_certificado(
-                participante, modelo, config, cache_estilo=estilos, nomes_usados=nomes_usados
-            )
+            # A trava vale por certificado (ver `trava_pdf`): uma prévia
+            # pedida no meio do lote espera só este, não o lote inteiro.
+            with TRAVA_PDF:
+                caminho = gerar_certificado(
+                    participante, modelo, config, cache_estilo=estilos, nomes_usados=nomes_usados
+                )
             resultado.sucesso.append(CertificadoGerado(participante, caminho))
         except Exception as erro:  # noqa: BLE001 - uma falha não derruba o lote
             resultado.erros.append((nome, f"{type(erro).__name__}: {erro}"))
@@ -1977,6 +1996,11 @@ def gerar_certificados(
                 callback_progresso(indice, total, nome)
             except Exception:  # noqa: BLE001 - a GUI não pode derrubar o lote
                 pass
+            except BaseException as interrupcao:
+                # Cancelamento (a GUI usa uma BaseException): o que já foi
+                # gerado segue junto, para o lote parcial poder ser enviado.
+                interrupcao.resultado_parcial = resultado  # type: ignore[attr-defined]
+                raise
 
     return resultado
 

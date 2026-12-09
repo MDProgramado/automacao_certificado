@@ -2,7 +2,9 @@
 Testes do envio pelo Gmail (Fase 6) — SEM rede: o serviço do Gmail é falso.
 
 Cobre: MIME com anexo e acentos, retomada pelo send_log.csv, novas
-tentativas em 429/5xx, erro permanente, cancelamento, limite diário,
+tentativas só quando o Gmail certamente recusou, envios "incertos" (5xx,
+tempo esgotado) que não se repetem sozinhos, erro permanente,
+cancelamento, limite em 24 horas corridas e o limite do próprio Gmail,
 token guardado em arquivo e escopo único.
 """
 
@@ -13,7 +15,7 @@ import json
 import shutil
 import threading
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from email import policy
 
 from tests import _ambiente  # noqa: F401  (antes de src)
@@ -29,17 +31,21 @@ from src.gerador import CertificadoGerado
 PDF_FALSO = b"%PDF-1.4\n% certificado ficticio \xe2\x9c\x93\n%%EOF\n"
 
 
-def _http_erro(status: int) -> HttpError:
-    return HttpError(httplib2.Response({"status": status}), b'{"error": {"message": "falso"}}')
+def _http_erro(status: int, motivo: str = "", mensagem: str = "falso", cabecalhos: dict | None = None) -> HttpError:
+    erro = {"code": status, "message": mensagem}
+    if motivo:
+        erro["errors"] = [{"reason": motivo, "message": mensagem}]
+    resposta = httplib2.Response({"status": status, **(cabecalhos or {})})
+    return HttpError(resposta, json.dumps({"error": erro}).encode("utf-8"))
 
 
 class ServicoFalso:
     """Imita `servico.users().messages().send(userId, body).execute()`."""
 
-    def __init__(self, falhas: dict[int, list[int]] | None = None) -> None:
+    def __init__(self, falhas: dict[int, int | Exception] | None = None) -> None:
         self.enviadas: list[dict] = []
         self.chamadas = 0
-        self._falhas = falhas or {}  # índice da chamada -> status HTTP
+        self._falhas = falhas or {}  # índice da chamada -> status HTTP ou exceção
 
     def users(self) -> "ServicoFalso":
         return self
@@ -55,6 +61,8 @@ class ServicoFalso:
     def execute(self) -> dict:
         self.chamadas += 1
         status = self._falhas.get(self.chamadas)
+        if isinstance(status, BaseException):
+            raise status
         if status:
             raise _http_erro(status)
         self.enviadas.append(self._corpo)
@@ -164,14 +172,54 @@ class TestLote(Base):
         resumo = self.lote(terceiro)
         self.assertEqual((terceiro.chamadas, resumo.pulados), (0, 3))
 
-    def test_429_e_5xx_tentam_de_novo_com_espera_crescente(self) -> None:
-        servico = ServicoFalso(falhas={1: 429, 2: 503})
+    def test_recusas_certas_tentam_de_novo_com_espera_crescente(self) -> None:
+        # 429 e 403 de ritmo: o Gmail recusou, repetir não duplica.
+        servico = ServicoFalso(falhas={1: 429, 2: _http_erro(403, "userRateLimitExceeded")})
         resumo = self.lote(servico)
         self.assertEqual(resumo.enviados, 3)
         self.assertEqual(servico.chamadas, 5)
         recuos = [s for s in self.esperas if s != 0.5]
         self.assertEqual(len(recuos), 2)
         self.assertTrue(2 <= recuos[0] < 3 and 4 <= recuos[1] < 5, recuos)
+
+    def test_5xx_e_tempo_esgotado_ficam_incertos_e_nao_repetem(self) -> None:
+        servico = ServicoFalso(falhas={1: 503, 3: TimeoutError("timed out")})
+        resumo = self.lote(servico)
+        self.assertEqual(servico.chamadas, 3, "nenhuma nova tentativa automática")
+        self.assertEqual(resumo.enviados, 1)
+        self.assertEqual([item.email for item, _ in resumo.incertos], ["joao@exemplo.com", "beto@exemplo.com"])
+        status = {linha["email"]: linha["status"] for linha in envio.ler_log(self.pasta)}
+        self.assertTrue(status["joao@exemplo.com"].startswith("incerto: Sem confirmação"))
+        self.assertEqual(envio.envios_24h(datetime(2030, 1, 1 + len(self._testMethodName) % 27, 10, 0)), 3,
+                         "incerto conta no limite: pode ter saído")
+
+        # Retomada comum: os incertos ficam de fora.
+        de_novo = ServicoFalso()
+        resumo = self.lote(de_novo)
+        self.assertEqual(de_novo.chamadas, 0)
+        self.assertEqual(resumo.incertos_de_fora, 2)
+        self.assertEqual([i.email for i in envio.incertos(self.itens, self.pasta)],
+                         ["joao@exemplo.com", "beto@exemplo.com"])
+
+        # O operador conferiu e pediu para reenviar.
+        confirmado = ServicoFalso()
+        resumo = self.lote(confirmado, reenviar_incertos=True)
+        self.assertEqual(confirmado.destinatarios(), ["joao@exemplo.com", "beto@exemplo.com"])
+        self.assertEqual(envio.incertos(self.itens, self.pasta), [])
+        self.assertEqual(envio.pendentes(self.itens, self.pasta), [])
+
+    def test_limite_do_proprio_gmail_para_o_lote_sem_erro(self) -> None:
+        recusa = _http_erro(429, "rateLimitExceeded",
+                            "User-rate limit exceeded.  Retry after 2030-01-02T15:00:00.000Z")
+        servico = ServicoFalso(falhas={2: recusa})
+        resumo = self.lote(servico)
+        self.assertEqual(servico.chamadas, 2, "não fica insistindo até o dia seguinte")
+        self.assertTrue(resumo.limite_atingido and resumo.limite_gmail)
+        self.assertEqual((resumo.enviados, resumo.restantes, resumo.erros), (1, 2, []))
+        self.assertIsNotNone(resumo.libera_em)
+        self.assertEqual(len(envio.ler_log(self.pasta)), 1, "quem foi recusado não ganha linha de erro")
+        self.assertEqual([i.email for i in envio.pendentes(self.itens, self.pasta)],
+                         ["ana@exemplo.com", "beto@exemplo.com"])
 
     def test_erro_permanente_anota_e_segue(self) -> None:
         servico = ServicoFalso(falhas={1: 400})
@@ -196,19 +244,29 @@ class TestLote(Base):
         self.assertEqual(resumo.enviados, 0)
         self.assertEqual(envio.ler_log(self.pasta), [], "cancelado não vira erro no log")
 
-    def test_limite_diario(self) -> None:
-        dia = datetime(2030, 3, 5, 9, 0)
+    def test_limite_em_24_horas_corridas(self) -> None:
+        noite = datetime(2030, 3, 5, 23, 0)
         servico = ServicoFalso()
-        resumo = self.lote(servico, limite_diario=2, agora=lambda: dia)
+        resumo = self.lote(servico, limite_diario=2, agora=lambda: noite)
         self.assertTrue(resumo.limite_atingido)
+        self.assertFalse(resumo.limite_gmail)
         self.assertEqual((resumo.enviados, resumo.restantes), (2, 1))
-        self.assertEqual(envio.envios_hoje(dia.date()), 2)
-        # No dia seguinte, continua de onde parou.
-        amanha = datetime(2030, 3, 6, 9, 0)
+        self.assertEqual(envio.envios_24h(noite), 2)
+        self.assertEqual(resumo.libera_em, noite + timedelta(hours=24))
+        # Virou o dia, mas o Gmail conta 24 h corridas: ainda não cabe.
+        madrugada = datetime(2030, 3, 6, 0, 30)
         servico = ServicoFalso()
-        resumo = self.lote(servico, limite_diario=2, agora=lambda: amanha)
+        resumo = self.lote(servico, limite_diario=2, agora=lambda: madrugada)
+        self.assertEqual(servico.chamadas, 0)
+        self.assertTrue(resumo.limite_atingido)
+        self.assertEqual(envio.libera_em(2, madrugada), noite + timedelta(hours=24))
+        # 24 h depois, continua de onde parou.
+        depois = noite + timedelta(hours=24, seconds=1)
+        servico = ServicoFalso()
+        resumo = self.lote(servico, limite_diario=2, agora=lambda: depois)
         self.assertEqual(servico.destinatarios(), ["beto@exemplo.com"])
         self.assertFalse(resumo.limite_atingido)
+        self.assertIsNone(envio.libera_em(2, depois))
 
 
 class TestRobustez(Base):
@@ -302,9 +360,13 @@ class TestRobustez(Base):
         caminho = envio.pasta_envio() / envio.ARQUIVO_CONTAGEM
         anterior = caminho.read_bytes() if caminho.exists() else None
         try:
-            caminho.write_text(json.dumps({"2031-05-05": "x", "2031-05-06": 7}), encoding="utf-8")
-            self.assertEqual(envio.envios_hoje(datetime(2031, 5, 5).date()), 0)
-            self.assertEqual(envio.envios_hoje(datetime(2031, 5, 6).date()), 7)
+            # Formato antigo (por dia) ou lixo: não quebra.
+            caminho.write_text(json.dumps({"2031-05-06": 7}), encoding="utf-8")
+            self.assertEqual(envio.envios_24h(datetime(2031, 5, 6, 12)), 0)
+            caminho.write_text(json.dumps(["x", 5, {"a": 1}, "2031-05-06T10:00:00", "2031-05-04T10:00:00",
+                                           "2031-05-06T09:00:00+00:00", "2099-01-01T00:00:00"]),
+                               encoding="utf-8")
+            self.assertEqual(envio.envios_24h(datetime(2031, 5, 6, 12)), 2)
         finally:
             if anterior is None:
                 caminho.unlink(missing_ok=True)
@@ -316,8 +378,42 @@ class TestRobustez(Base):
         cancelar.set()
         with self.assertRaises(InterruptedError):
             envio.enviar_teste(
-                ServicoFalso(falhas={1: 503}), self.itens[0], "eu@exemplo.com", "a", "b", cancelar=cancelar
+                ServicoFalso(falhas={1: 429}), self.itens[0], "eu@exemplo.com", "a", "b", cancelar=cancelar
             )
+
+
+class TestClassificacao(unittest.TestCase):
+    """Repetir só o que o Gmail certamente recusou; o resto não duplica."""
+
+    def test_classificar(self) -> None:
+        agora = datetime(2030, 1, 1, 12, 0)
+        casos = [
+            (_http_erro(429), envio.REPETIR),
+            (_http_erro(403, "rateLimitExceeded"), envio.REPETIR),
+            (_http_erro(403, "userRateLimitExceeded"), envio.REPETIR),
+            (_http_erro(403, "dailyLimitExceeded"), envio.LIMITE),
+            (_http_erro(400, "invalidArgument", "Daily user sending limit exceeded"), envio.LIMITE),
+            (_http_erro(429, cabecalhos={"retry-after": "3600"}), envio.LIMITE),
+            (_http_erro(429, cabecalhos={"retry-after": "5"}), envio.REPETIR),
+            (_http_erro(403, "insufficientPermissions"), envio.FALHA),
+            (_http_erro(400), envio.FALHA),
+            (_http_erro(500), envio.INCERTO),
+            (_http_erro(503, "backendError"), envio.INCERTO),
+            (TimeoutError("timed out"), envio.INCERTO),
+            (ConnectionResetError(), envio.INCERTO),
+            (ConnectionRefusedError(), envio.REPETIR),
+            (httplib2.ServerNotFoundError("sem DNS"), envio.REPETIR),
+            (ValueError("anexo"), envio.FALHA),
+        ]
+        for erro, esperado in casos:
+            with self.subTest(erro=repr(erro)):
+                self.assertEqual(envio.classificar_erro(erro, agora), esperado)
+
+    def test_retry_after_na_mensagem(self) -> None:
+        erro = _http_erro(429, "rateLimitExceeded", "Retry after 2030-01-01T15:00:00.000Z")
+        liberado = envio._liberado_em(erro)
+        esperado = datetime.fromisoformat("2030-01-01T15:00:00+00:00").astimezone().replace(tzinfo=None)
+        self.assertEqual(liberado, esperado)
 
 
 class TestFechamentoDaJanela(unittest.TestCase):
@@ -343,6 +439,30 @@ class TestFechamentoDaJanela(unittest.TestCase):
         janela._destruida = True
         Aplicacao._processar_eventos(janela)
         self.assertEqual(reagendado, [True])
+
+    def test_geracao_cancelada_entrega_o_lote_parcial(self) -> None:
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from src.gerador import ResultadoGeracao
+        from src.gui import Aplicacao
+
+        entregues: list[ResultadoGeracao] = []
+        janela = SimpleNamespace(
+            _gerando=True,
+            _ultima_pasta_execucao=None,
+            _atualizar_estado_da_interface=lambda: None,
+            _var_status=SimpleNamespace(set=lambda valor: None),
+            _log=lambda *a, **k: None,
+            _preparar_envio=entregues.append,
+            _encerrar_se_pendente=lambda: None,
+        )
+        parcial = ResultadoGeracao(pasta=str(_ambiente.PASTA_DADOS / "saida" / "parcial"))
+        Aplicacao._ao_cancelar_geracao(janela, 2, parcial)
+        self.assertEqual(entregues, [parcial], "sem isso a pasta cancelada fica sem lista_envio.csv")
+        self.assertEqual(janela._ultima_pasta_execucao, Path(parcial.pasta))
+        Aplicacao._ao_cancelar_geracao(janela, 0, None)
+        self.assertEqual(len(entregues), 1)
 
 
 class TestCredenciais(unittest.TestCase):

@@ -60,9 +60,23 @@ try:
         "google.oauth2.credentials",
         "google.auth.transport.requests",
         "google_auth_oauthlib.flow",
-        "keyring.backends.Windows",
     ]
 except ImportError:
+    pass
+
+# Token no Gerenciador de Credenciais do Windows (keyring). O keyring acha
+# os "backends" pelos entry points dos metadados do pacote: sem os metadados
+# no executável, ele cai num backend nulo e o token iria para o arquivo. Não
+# depende do hook do pyinstaller-hooks-contrib (que pode faltar ou mudar).
+try:
+    from PyInstaller.utils.hooks import copy_metadata
+
+    datas += copy_metadata("keyring")
+    hiddenimports += collect_submodules("keyring.backends") + [
+        "win32ctypes.core",
+        "win32ctypes.pywin32.win32cred",
+    ]
+except Exception:
     pass
 
 a = Analysis(
@@ -78,6 +92,18 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+
+# O hook do pyinstaller-hooks-contrib para o googleapiclient copia os 600+
+# documentos de descoberta de TODAS as APIs do Google (~110 MB). Só o do
+# Gmail é usado (`build("gmail", "v1")`): os outros saem daqui.
+_DESCOBERTA = "googleapiclient/discovery_cache/documents/"
+a.datas = [
+    item
+    for item in a.datas
+    if not item[0].replace("\\", "/").startswith(_DESCOBERTA)
+    or item[0].replace("\\", "/") == _DESCOBERTA + "gmail.v1.json"
+]
+
 pyz = PYZ(a.pure)
 
 icone = RAIZ / "assets" / "icone.ico"

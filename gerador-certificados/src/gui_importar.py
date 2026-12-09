@@ -35,6 +35,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 from . import armazenamento, marcadores, templates
+from .trava_pdf import TRAVA_PDF
 
 # Rótulos do seletor, na ordem de `CAMPOS_MARCADOR`.
 _ROTULOS = [rotulo for rotulo, _ in marcadores.CAMPOS_MARCADOR.values()]
@@ -235,7 +236,8 @@ class AbaImportarModelo(ttk.Frame):
 
         def trabalho() -> None:
             try:
-                analise = marcadores.analisar_pdf(destino)
+                with TRAVA_PDF:
+                    analise = marcadores.analisar_pdf(destino)
                 self._fila.put(("ok", analise))
             except Exception as erro:  # noqa: BLE001 - vira mensagem na tela
                 self._fila.put(("erro", f"{type(erro).__name__}: {erro}"))
@@ -337,9 +339,10 @@ class AbaImportarModelo(ttk.Frame):
             return
         mapeamento = self._mapeamento_atual()
         try:
-            caminho = templates.salvar_config_por_marcadores(
-                self._caminho_pdf, mapeamento, analise=self._analise
-            )
+            with TRAVA_PDF:
+                caminho = templates.salvar_config_por_marcadores(
+                    self._caminho_pdf, mapeamento, analise=self._analise
+                )
         except Exception as erro:  # noqa: BLE001
             messagebox.showerror("Não foi possível salvar o modelo", f"{type(erro).__name__}: {erro}")
             return
@@ -379,7 +382,8 @@ class AbaImportarModelo(ttk.Frame):
             if chave in vistos:
                 continue
             vistos.add(chave)
-            resolvidas = marcadores.resolver_fontes(paragrafo.fonte, paragrafo.fonte_negrito, paragrafo.serifada)
+            with TRAVA_PDF:  # abre os arquivos de fonte com o PyMuPDF
+                resolvidas = marcadores.resolver_fontes(paragrafo.fonte, paragrafo.fonte_negrito, paragrafo.serifada)
             if resolvidas.arquivo_regular is not None:
                 linhas.append(f"✓ {paragrafo.fonte}: {resolvidas.arquivo_regular}")
                 if resolvidas.arquivo_negrito is not None:

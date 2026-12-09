@@ -24,6 +24,7 @@ import sys
 import threading
 import tkinter as tk
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -41,6 +42,13 @@ def _abrir_no_sistema(caminho: Path) -> None:
         subprocess.Popen(["open", str(caminho)])
     else:
         subprocess.Popen(["xdg-open", str(caminho)])
+
+
+def _quando(momento: datetime) -> str:
+    """'hoje às 14:05', 'amanhã às 09:30' ou '12/03 às 08:00'."""
+    dias = (momento.date() - datetime.now().date()).days
+    dia = {0: "hoje", 1: "amanhã"}.get(dias, f"{momento:%d/%m}")
+    return f"{dia} às {momento:%H:%M}"
 
 
 class AbaEnvio(ttk.Frame):
@@ -231,22 +239,29 @@ class AbaEnvio(ttk.Frame):
         self._var_conta.set(texto)
 
     def _atualizar_contagem(self) -> None:
-        hoje = envio.envios_hoje()
+        recentes = envio.envios_24h()
         if self._pasta is None or not self._itens:
-            self._var_contagem.set(f"Enviados hoje (todas as execuções): {hoje} de {envio.LIMITE_SEGURO_DIA}.")
+            self._var_contagem.set(
+                f"Enviados nas últimas 24 horas (todas as execuções): {recentes} de {envio.LIMITE_SEGURO_DIA}."
+            )
             self._botao_enviar.configure(text="Enviar", state="disabled")
             self._botao_teste.configure(state="disabled")
             return
         faltam = envio.pendentes(self._itens, self._pasta)
+        duvidosos = envio.incertos(self._itens, self._pasta)
         sem_email = sum(1 for item in self._itens if not item.email)
-        feitos = len([item for item in self._itens if item.email]) - len(faltam)
-        self._var_contagem.set(
+        feitos = len([item for item in self._itens if item.email]) - len(faltam) - len(duvidosos)
+        texto = (
             f"{len(self._itens)} certificado(s)  •  {feitos} já enviado(s)  •  {len(faltam)} pendente(s)"
-            f"  •  {sem_email} sem e-mail  •  hoje: {hoje} de {envio.LIMITE_SEGURO_DIA}"
+            f"  •  {sem_email} sem e-mail"
         )
+        if duvidosos:
+            texto += f"  •  {len(duvidosos)} incerto(s)"
+        self._var_contagem.set(f"{texto}  •  últimas 24 h: {recentes} de {envio.LIMITE_SEGURO_DIA}")
         livre = not self._ocupada
         self._botao_enviar.configure(
-            text=f"Enviar {len(faltam)} e-mail(s)", state="normal" if faltam and livre else "disabled"
+            text=f"Enviar {len(faltam)} e-mail(s)" if faltam else "Enviar...",
+            state="normal" if (faltam or duvidosos) and livre else "disabled",
         )
         self._botao_teste.configure(state="normal" if livre else "disabled")
 
@@ -381,26 +396,47 @@ class AbaEnvio(ttk.Frame):
         if remetente is None:
             return
         faltam = envio.pendentes(self._itens, self._pasta)
-        if not faltam:
+        duvidosos = envio.incertos(self._itens, self._pasta)
+        reenviar_incertos = False
+        if duvidosos:
+            resposta = messagebox.askyesnocancel(
+                "E-mails incertos",
+                f"{len(duvidosos)} e-mail(s) ficaram INCERTOS numa tentativa anterior "
+                f"(ex.: {duvidosos[0].email}): o Gmail não confirmou o envio, mas eles podem "
+                "ter saído.\n\n"
+                "Confira antes na pasta \"Enviados\" do Gmail.\n\n"
+                "Sim = reenviar também esses (quem já recebeu vai receber de novo).\n"
+                "Não = enviar só os pendentes e deixar os incertos de fora.\n"
+                "Cancelar = não enviar agora.",
+                icon="warning",
+            )
+            if resposta is None:
+                return
+            reenviar_incertos = bool(resposta)
+        lote = faltam + duvidosos if reenviar_incertos else faltam
+        if not lote:
             return
-        hoje = envio.envios_hoje()
-        cabem = max(0, envio.LIMITE_SEGURO_DIA - hoje)
+        recentes = envio.envios_24h()
+        cabem = max(0, envio.LIMITE_SEGURO_DIA - recentes)
         texto = (
-            f"Enviar {len(faltam)} e-mail(s), um por pessoa, com o certificado em anexo?\n\n"
+            f"Enviar {len(lote)} e-mail(s), um por pessoa, com o certificado em anexo?\n\n"
             f"Remetente: a conta Google autorizada neste computador ({remetente}).\n"
-            f"Assunto: {envio.preencher(self._var_assunto.get(), faltam[0])}\n\n"
-            f"Quem já recebeu (send_log.csv) é pulado. Hoje já foram {hoje} envio(s)."
+            f"Assunto: {envio.preencher(self._var_assunto.get(), lote[0])}\n\n"
+            f"Quem já recebeu (send_log.csv) é pulado. Nas últimas 24 horas já foram {recentes} envio(s)."
         )
-        if len(faltam) > cabem:
+        if len(lote) > cabem:
             texto += (
-                f"\n\n⚠ Isso passa do limite seguro de {envio.LIMITE_SEGURO_DIA} e-mails por dia "
-                f"(o Gmail aceita cerca de {envio.LIMITE_GMAIL_DIA}/dia numa conta comum). "
-                f"Hoje saem {cabem}; o lote para sozinho e o resto fica pendente. Amanhã, abra esta "
-                "mesma execução (\"Abrir outra execução...\") e clique em Enviar: o send_log.csv "
-                "pula quem já recebeu."
+                f"\n\n⚠ Isso passa do limite seguro de {envio.LIMITE_SEGURO_DIA} e-mails em 24 horas "
+                f"(o Gmail aceita cerca de {envio.LIMITE_GMAIL_DIA} e conta 24 horas corridas, não o dia "
+                f"do calendário). Agora saem {cabem}; o lote para sozinho e o resto fica pendente. "
+                "Depois, abra esta mesma execução (\"Abrir outra execução...\") e clique em Enviar: "
+                "o send_log.csv pula quem já recebeu."
             )
         if cabem == 0:
-            messagebox.showwarning("Limite diário", texto)
+            quando = envio.libera_em()
+            if quando is not None:
+                texto += f"\n\nVolta a caber envio a partir de {_quando(quando)}."
+            messagebox.showwarning("Limite de 24 horas", texto)
             return
         if not messagebox.askyesno("Confirmar envio", texto, icon="warning"):
             return
@@ -413,8 +449,8 @@ class AbaEnvio(ttk.Frame):
             pausa = envio.PAUSA_PADRAO
         itens, pasta = list(self._itens), self._pasta
         self._var_progresso.set(0.0)
-        self._var_status.set(f"Enviando 0/{len(faltam)}...")
-        self._registrar(f"Envio iniciado: {len(faltam)} e-mail(s) de {remetente}.", "info")
+        self._var_status.set(f"Enviando 0/{len(lote)}...")
+        self._registrar(f"Envio iniciado: {len(lote)} e-mail(s) de {remetente}.", "info")
 
         def progresso(feitos: int, total: int, item: ItemEnvio, status: str) -> None:
             self._fila.put(("progresso", feitos, total, item.email, status))
@@ -425,6 +461,7 @@ class AbaEnvio(ttk.Frame):
                 resumo = envio.enviar_lote(
                     servico, itens, pasta, assunto, corpo,
                     pausa=pausa, cancelar=self._cancelar, progresso=progresso,
+                    reenviar_incertos=reenviar_incertos,
                 )
             except Exception as erro:  # noqa: BLE001
                 self._fila.put(("erro", "Envio", envio.descrever_erro(erro)))
@@ -462,7 +499,11 @@ class AbaEnvio(ttk.Frame):
             _, feitos, total, email, status = evento
             self._var_progresso.set(100.0 * feitos / max(1, total))
             self._var_status.set(f"{feitos}/{total} — {email}: {status}")
-            if status != envio.STATUS_ENVIADO:
+            if status == envio.STATUS_INCERTO:
+                self._registrar(
+                    f"Sem confirmação do Gmail para {email}: pode ter saído (detalhe no send_log.csv).", "aviso"
+                )
+            elif status != envio.STATUS_ENVIADO:
                 self._registrar(f"Falha ao enviar para {email} (detalhe no send_log.csv).", "aviso")
             return False
 
@@ -505,17 +546,40 @@ class AbaEnvio(ttk.Frame):
         if resumo.erros:
             linhas.append(f"{len(resumo.erros)} falha(s) — rode de novo para tentar só essas:")
             linhas += [f"• {item.email}: {motivo}" for item, motivo in resumo.erros[:8]]
+        if resumo.incertos:
+            linhas.append(
+                f"{len(resumo.incertos)} INCERTO(s): o Gmail não confirmou, mas o e-mail pode ter saído. "
+                "Confira na pasta \"Enviados\" do Gmail. Eles não são reenviados sozinhos: ao clicar "
+                "em Enviar de novo, o programa pergunta se deve incluí-los."
+            )
+            linhas += [f"• {item.email}" for item, _motivo in resumo.incertos[:8]]
+        if resumo.incertos_de_fora:
+            linhas.append(f"{resumo.incertos_de_fora} incerto(s) de tentativas anteriores ficaram de fora.")
         if resumo.cancelado:
             linhas.append(f"Cancelado: {resumo.restantes} ficaram pendentes.")
         if resumo.limite_atingido:
+            quando = f" a partir de {_quando(resumo.libera_em)}" if resumo.libera_em else " mais tarde"
+            if resumo.limite_gmail:
+                linhas.append(
+                    f"O Gmail recusou mais envios: a conta chegou ao limite dela. {resumo.restantes} "
+                    "pendente(s), nenhum marcado como erro."
+                )
+            else:
+                linhas.append(
+                    f"Limite seguro de {envio.LIMITE_SEGURO_DIA} e-mails em 24 horas atingido: "
+                    f"{resumo.restantes} pendente(s)."
+                )
             linhas.append(
-                f"Limite seguro do dia ({envio.LIMITE_SEGURO_DIA}) atingido: {resumo.restantes} pendente(s). "
-                "Amanhã, abra esta execução e clique em Enviar — quem já recebeu é pulado."
+                f"Continue{quando}: abra esta execução e clique em Enviar — quem já recebeu é pulado."
             )
         linhas.append(f"Registro: {self._pasta / envio.ARQUIVO_LOG}" if self._pasta else "")
         texto = "\n".join(linha for linha in linhas if linha)
         self._var_status.set(linhas[0])
-        nivel = "aviso" if (resumo.erros or resumo.cancelado or resumo.limite_atingido) else "sucesso"
+        nivel = (
+            "aviso"
+            if (resumo.erros or resumo.incertos or resumo.cancelado or resumo.limite_atingido)
+            else "sucesso"
+        )
         self._registrar(" ".join(texto.splitlines()), nivel)
         (messagebox.showwarning if nivel == "aviso" else messagebox.showinfo)("Envio concluído", texto)
         self._atualizar_contagem()

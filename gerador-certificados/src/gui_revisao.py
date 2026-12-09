@@ -28,6 +28,7 @@ import pymupdf
 from . import gerador, revisao
 from .dados import Participante
 from .templates import Modelo
+from .trava_pdf import TRAVA_PDF
 
 _LARGURA_EXEMPLO = 900
 _INTERVALO_FILA = 100
@@ -97,13 +98,15 @@ def renderizar_exemplo(
     pasta = criar_pasta()
     try:
         config_local = replace(config, pasta_saida=str(pasta), pasta_por_execucao=False)
-        caminho = gerador.gerar_certificado(participante, modelo, config_local)
-        with pymupdf.open(caminho) as documento:
-            pagina = documento.load_page(0)
-            recorte = area_da_frase(modelo, pagina)
-            zoom = min(3.0, _LARGURA_EXEMPLO / max(1.0, recorte.width))
-            pixmap = pagina.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=recorte, alpha=False)
-            return Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+        # Uma prévia da janela principal pode estar rodando (ver `trava_pdf`).
+        with TRAVA_PDF:
+            caminho = gerador.gerar_certificado(participante, modelo, config_local)
+            with pymupdf.open(caminho) as documento:
+                pagina = documento.load_page(0)
+                recorte = area_da_frase(modelo, pagina)
+                zoom = min(3.0, _LARGURA_EXEMPLO / max(1.0, recorte.width))
+                pixmap = pagina.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=recorte, alpha=False)
+                return Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
     finally:
         descartar_pasta(pasta)
 

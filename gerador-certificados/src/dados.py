@@ -679,8 +679,8 @@ def carregar_csv(caminho_csv: str | Path) -> pd.DataFrame:
     Carrega a planilha de participantes exportada do Google Forms.
 
     Tenta os encodings `utf-8-sig`, `utf-8` e `latin-1`, nessa ordem, e se o
-    pandas accusing erro de separador, refaz a leitura usando `sep=";"` —
-    caso comum emстеplanilhas exportadas em locale pt-BR.
+    pandas acusar erro de separador, refaz a leitura usando `sep=";"` —
+    caso comum em planilhas exportadas em locale pt-BR.
 
     Nenhuma limpeza é aplicada aqui: o DataFrame é devolvido como saiu do CSV.
 
@@ -714,7 +714,7 @@ def carregar_csv(caminho_csv: str | Path) -> pd.DataFrame:
         dataframe = pd.read_csv(io.StringIO(texto))
     except pd.errors.EmptyDataError as erro:
         raise ValueError(f"O arquivo está vazio (apenas cabeçalho ou nada): {caminho}") from erro
-    except pd.errors.ParserError as erro:
+    except pd.errors.ParserError:
         # Provável CSV com separador ponto e vírgula: nova tentativa.
         try:
             dataframe = pd.read_csv(io.StringIO(texto), sep=";")
@@ -789,6 +789,19 @@ def tratar_dados(
 
     coluna_nome = localizar_coluna(dados_limpos, COLUNAS_NOME_CANDIDATAS)
     coluna_email = localizar_coluna(dados_limpos, COLUNAS_EMAIL_CANDIDATAS)
+
+    if coluna_email is None:
+        # A coluna de e-mail existe, mas ninguém a preencheu: a remoção de
+        # colunas vazias a tirou. Ela volta (vazia) para que as pessoas
+        # apareçam como "sem e-mail" na revisão, em vez de a planilha inteira
+        # ser recusada por "falta a coluna de e-mail".
+        try:
+            coluna_vazia = localizar_coluna(dataframe, COLUNAS_EMAIL_CANDIDATAS)
+        except ValueError:
+            coluna_vazia = None
+        if coluna_vazia is not None:
+            dados_limpos[coluna_vazia] = ""
+            coluna_email = coluna_vazia
 
     disponiveis = ", ".join(str(c) for c in dados_limpos.columns)
 

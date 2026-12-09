@@ -65,7 +65,12 @@ Maria Clara Fernandes de Albuquerque Nascimento,maria@exemplo.com,Química e Art
       `%APPDATA%\GeradorCertificados\saida\AAAA-MM-DD_HHMM_<evento>\`, e o
       botão "Abrir pasta" abre essa pasta.
 - [ ] Abrir 2 certificados: texto certo, fundo intacto, nada de `[`.
-- [ ] Gerar de novo no mesmo minuto: os arquivos são substituídos (sem `_2`).
+- [ ] Gerar de novo no mesmo minuto: o segundo lote vai para uma pasta nova
+      (`..._2`), sem mexer no primeiro.
+- [ ] Gerar e cancelar no meio: a aba "Enviar por e-mail" recebe só os
+      certificados que saíram, e a pasta tem `lista_envio.csv`.
+- [ ] Gerar um lote e, enquanto roda, pedir a pré-visualização: a prévia
+      aparece (espera o certificado em andamento) e nada trava.
 
 ## Otimizar modelo
 
