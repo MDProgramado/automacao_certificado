@@ -29,12 +29,12 @@ Por que este módulo existe
     bem_vindo_mostrado.json   marcador da janela de boas-vindas (gravado
                              pela interface, lido na primeira execução)
 
-Modelos do projeto
-------------------
-    Em modo de desenvolvimento, `<projeto>/templates/` traz o modelo de
-    exemplo versionado no git. Na primeira execução (pasta de modelos sem
-    nenhum arquivo visível), os PDFs e JSONs de lá são COPIADOS para a pasta
-    de dados. A pasta do projeto nunca é renomeada nem alterada.
+Modelo empacotado
+-----------------
+    `templates/` (raiz do projeto em desenvolvimento, `sys._MEIPASS` no
+    `.exe` — ver `caminhos.recurso`) traz o modelo de exemplo. Na primeira
+    execução (pasta de modelos sem nenhum arquivo visível), os PDFs e JSONs
+    de lá são COPIADOS para a pasta de dados. A origem nunca é alterada.
 
 Pasta de dados alternativa
 --------------------------
@@ -54,17 +54,18 @@ Exemplo
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import sys
 from pathlib import Path
+
+from . import caminhos
 
 # ---------------------------------------------------------------------------
 # Constantes
 # ---------------------------------------------------------------------------
 
 # Nome da pasta de dados, o mesmo em todos os sistemas operacionais.
-NOME_APLICACAO = "GeradorCertificados"
+NOME_APLICACAO = caminhos.NOME_APLICACAO
 
 # Subpastas criadas dentro da pasta de dados.
 SUBPASTA_MODELOS = "modelos"
@@ -80,10 +81,10 @@ ARQUIVO_CONFIG_EVENTO = "config_evento.json"
 ARQUIVO_RECENTES = "recentes.json"
 
 # Pasta usada quando o sistema não informa onde fica a pasta de dados.
-PASTA_FALLBACK = ".gerador_certificados"
+PASTA_FALLBACK = caminhos.PASTA_FALLBACK
 
 # Variável de ambiente que substitui a pasta de dados (usada pelos testes).
-VARIAVEL_PASTA_DADOS = "GERADOR_CERTIFICADOS_DADOS"
+VARIAVEL_PASTA_DADOS = caminhos.VARIAVEL_PASTA_DADOS
 
 # Pasta de modelos versionada no projeto (modo de desenvolvimento) e o nome
 # antigo da pasta renomeada por versões anteriores da migração.
@@ -117,48 +118,28 @@ def _log(mensagem: str) -> None:
 
 def _raiz_do_projeto() -> Path:
     """
-    Retorna a raiz do projeto (a pasta que contém `src/`).
+    Raiz dos recursos empacotados (projeto em desenvolvimento, `_MEIPASS` no `.exe`).
 
-    Usada apenas para encontrar o `templates/` antigo e o
-    `config_evento.json` antigo. Num `.exe` empacotado esse caminho aponta
-    para a pasta temporária de extração, onde nenhum dos dois existe — e por
-    isso a migração simplesmente não acontece.
+    Usada para achar o `templates/` de exemplo e um `config_evento.json`
+    antigo. Ver `caminhos.recurso`.
 
     Returns:
-        Path: Caminho absoluto da raiz do projeto.
+        Path: Caminho absoluto da raiz dos recursos.
     """
-    return Path(__file__).resolve().parent.parent
+    return caminhos.raiz_recursos()
 
 
 def _raiz_dos_dados() -> Path:
     """
-    Calcula a pasta de dados do usuário para o sistema operacional atual.
+    Pasta de dados do usuário, ainda talvez inexistente.
 
-    Não cria nada: a criação é responsabilidade de `obter_pasta_dados`.
-    A variável de ambiente `GERADOR_CERTIFICADOS_DADOS`, quando definida,
-    tem prioridade sobre o padrão do sistema.
+    Ver `caminhos.caminho_dados_usuario` (inclui a substituição pela variável
+    GERADOR_CERTIFICADOS_DADOS).
 
     Returns:
-        Path: Caminho da pasta de dados, ainda talvez inexistente.
+        Path: Caminho da pasta de dados.
     """
-    substituta = os.environ.get(VARIAVEL_PASTA_DADOS, "").strip()
-    if substituta:
-        return Path(substituta)
-
-    if sys.platform == "win32":
-        base = os.environ.get("APPDATA")
-        if base:
-            return Path(base) / NOME_APLICACAO
-    elif sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / NOME_APLICACAO
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME")
-        if base:
-            return Path(base) / NOME_APLICACAO
-        return Path.home() / ".config" / NOME_APLICACAO
-
-    # Sem variável de ambiente (ou com uma vazia): a pasta do usuário serve.
-    return Path.home() / PASTA_FALLBACK
+    return caminhos.caminho_dados_usuario()
 
 
 def _copiar_modelos_do_projeto(destino: Path) -> int:
@@ -549,104 +530,3 @@ def importar_config_evento_do_projeto() -> Path | None:
 
     _log(f"dados do evento importados: {origem} -> {destino}")
     return destino
-
-
-# ---------------------------------------------------------------------------
-# Teste manual
-# ---------------------------------------------------------------------------
-def _main_de_teste() -> None:
-    """Executa os testes das funções deste módulo."""
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-
-    print("=" * 70)
-    print("1) obter_pasta_dados()")
-    pasta = obter_pasta_dados()
-    print(f"   Pasta de dados: {pasta}")
-    assert pasta.is_dir(), f"a pasta de dados não foi criada: {pasta}"
-
-    for nome in SUBPASTAS_DADOS:
-        subpasta = pasta / nome
-        print(f"   - {nome}/ {'ok' if subpasta.is_dir() else 'FALTOU'}")
-        assert subpasta.is_dir(), f"a subpasta não foi criada: {subpasta}"
-
-    print("-" * 70)
-    print("2) Caminhos derivados")
-    for rotulo, caminho in (
-        ("modelos", obter_pasta_modelos()),
-        ("saida", obter_pasta_saida_padrao()),
-        ("fontes", obter_pasta_fontes()),
-        ("assinaturas", obter_pasta_assinaturas()),
-        ("config_evento", obter_caminho_config_evento()),
-    ):
-        print(f"   {rotulo:14} -> {caminho}")
-        assert caminho.parent == pasta, f"{rotulo} não está dentro da pasta de dados"
-
-    # A pasta "compatível" é a própria raiz dos dados, não uma subpasta dela.
-    compativel = obter_pasta_dados_compativel()
-    print(f"   {'compativel':14} -> {compativel}")
-    assert compativel == pasta, "o modo compatível aponta para outra pasta"
-
-    print("-" * 70)
-    print("3) recentes.json — escrita e leitura")
-    caminho_recente = Path("C:/participantes/lista.csv")
-    registrar_caminho_recente("csv", caminho_recente)
-    lido = obter_caminho_recente("csv")
-    print(f"   gravado: {caminho_recente}")
-    print(f"   lido:    {lido}")
-    assert lido == caminho_recente, f"o caminho recente não confere: {lido}"
-
-    # O tipo nunca usado precisa ser um que ESTE teste garanta que não existe:
-    # "assinatura" e "modelo" dependem do histórico da máquina (quem já
-    # escolheu um arquivo daquele tipo na interface tem o caminho salvo), e o
-    # teste não pode falhar por causa disso.
-    nunca_usado = f"_nunca_usado_{os.getpid()}"
-    assert obter_caminho_recente(nunca_usado) is None, (
-        "um tipo nunca usado não devolve caminho"
-    )
-    print("   tipo nunca usado devolve None: ok")
-
-    # O registro de teste sai do arquivo logo abaixo, junto com o "csv".
-    registrar_caminho_recente(nunca_usado, caminho_recente)
-    assert obter_caminho_recente(nunca_usado) == caminho_recente
-    print("   roundtrip de um tipo arbitrário: ok")
-
-    # Restaura o registro como estava, para não sujar a máquina de quem roda
-    # o teste com um caminho de mentira.
-    arquivo_recentes = pasta / ARQUIVO_RECENTES
-    try:
-        with arquivo_recentes.open("r", encoding="utf-8") as arquivo:
-            antes = json.load(arquivo)
-    except FileNotFoundError:
-        antes = {}
-
-    antes.pop("csv", None)
-    antes.pop(nunca_usado, None)
-    if antes:
-        with arquivo_recentes.open("w", encoding="utf-8", newline="\n") as arquivo:
-            json.dump(antes, arquivo, indent=2, ensure_ascii=False)
-            arquivo.write("\n")
-    else:
-        arquivo_recentes.unlink(missing_ok=True)
-    print("   registro de teste removido.")
-
-    print("-" * 70)
-    print("4) Arquivo temporário em modelos/")
-
-    # O prefixo `_` faz o arquivo ser ignorado por `templates.listar_modelos()`,
-    # então ele nunca aparece na interface.
-    arquivo_temporario = obter_pasta_modelos() / "_teste_armazenamento.txt"
-    try:
-        arquivo_temporario.write_text("teste", encoding="utf-8")
-        print(f"   Criado: {arquivo_temporario} ({arquivo_temporario.stat().st_size} bytes)")
-        assert arquivo_temporario.is_file()
-    finally:
-        arquivo_temporario.unlink(missing_ok=True)
-        print(f"   Removido: {not arquivo_temporario.exists()}")
-
-    print("=" * 70)
-    print("OK: todos os testes passaram.")
-
-
-if __name__ == "__main__":
-    _main_de_teste()

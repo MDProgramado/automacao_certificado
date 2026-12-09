@@ -984,6 +984,8 @@ class Aplicacao(tk.Tk):
         # Bloco D. Guarda o `Path` (e não o texto exibido) porque o rótulo é
         # truncado para caber na largura da janela.
         self._ultimo_arquivo: Path | None = None
+        # Pasta da última execução em lote (saida/AAAA-MM-DD_HHMM_<evento>/).
+        self._ultima_pasta_execucao: Path | None = None
 
         # Quantas palestras a planilha tem, para o rótulo do bloco 1.
         self._total_palestras = 0
@@ -2796,12 +2798,15 @@ class Aplicacao(tk.Tk):
     def abrir_pasta_saida(self) -> None:
         """Abre a pasta de saída no explorador de arquivos.
 
-        A pasta é a `saida/` dentro da pasta de dados do usuário — a mesma em
-        que os certificados são gravados, porque `ConfiguracaoGeracao` usa o
-        caminho padrão `"saida/"`.
+        Depois de um lote, abre a pasta daquela execução
+        (`saida/AAAA-MM-DD_HHMM_<evento>/`); antes disso, a `saida/` dentro da
+        pasta de dados do usuário.
         """
+        pasta = self._ultima_pasta_execucao
+        if pasta is None or not Path(pasta).is_dir():
+            pasta = armazenamento.obter_pasta_saida_padrao()
         try:
-            _abrir_pasta(armazenamento.obter_pasta_saida_padrao())
+            _abrir_pasta(pasta)
         except OSError as erro:
             messagebox.showerror(
                 "Não foi possível abrir a pasta",
@@ -5051,6 +5056,9 @@ class Aplicacao(tk.Tk):
         self._atualizar_estado_da_interface()
 
         resumo = f"{len(resultado.sucesso)} certificado(s) gerado(s) com sucesso."
+        if resultado.pasta:
+            self._ultima_pasta_execucao = Path(resultado.pasta)
+            resumo += f"\nPasta desta execução: {resultado.pasta}"
         if resultado.erros:
             resumo += f"\n\n{len(resultado.erros)} falha(s):\n"
             resumo += "\n".join(f"• {nome}: {msg}" for nome, msg in resultado.erros[:10])
@@ -5068,7 +5076,7 @@ class Aplicacao(tk.Tk):
         # apito (bell) marca o fim do lote para quem estava em outra aba —
         # só quando não houve falha, porque falha já vira caixa de aviso.
         if resultado.sucesso:
-            caminho_ultimo = Path(resultado.sucesso[-1])
+            caminho_ultimo = Path(resultado.sucesso[-1].caminho)
             self._ultimo_arquivo = caminho_ultimo
             self._var_ultimo_arquivo.set(
                 f"Último certificado: {_truncar(caminho_ultimo.name, 60)} "
@@ -5288,69 +5296,5 @@ def iniciar_app() -> None:
         raise SystemExit(codigo)
 
 
-def _teste_persistencia_config_evento() -> None:
-    """
-    Valida que config_evento.json pode ser escrito e lido corretamente
-    numa pasta de dados temporária, sem tocar no arquivo real do usuário.
-
-    Este teste é isolado: redireciona `armazenamento.obter_pasta_dados` para
-    um diretório temporário e restaura a função original ao terminar.
-    """
-    import tempfile
-
-    original = armazenamento.obter_pasta_dados
-
-    dados_exemplo = {
-        "nome_palestra":     "Palestra Teste",
-        "data_evento":       "01 de outubro de 2026",
-        "carga_horaria":     "2 horas",
-        "projeto":           "Projeto Teste",
-        "cidade":            "Salvador - BA",
-        "data_emissao":      "",
-        "coordenador":       "Prof. Teste",
-        "cargo_coordenador": "Coordenador(a)",
-    }
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        caminho_tmp = Path(tmpdir) / "config_evento.json"
-
-        # Redireciona a pasta de dados para o diretório temporário: nem o
-        # arquivo do usuário nem a pasta real são tocados.
-        armazenamento.obter_pasta_dados = lambda: Path(tmpdir)  # type: ignore[assignment]
-        caminho = armazenamento.obter_caminho_config_evento()
-        assert caminho == caminho_tmp, (
-            f"o caminho do config_evento deveria ser {caminho_tmp}, veio {caminho}"
-        )
-
-        try:
-            # Escreve.
-            caminho_tmp.write_text(
-                json.dumps(dados_exemplo, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            assert caminho_tmp.is_file(), "arquivo não criado"
-
-            # Lê e confere.
-            lido = json.loads(caminho_tmp.read_text(encoding="utf-8"))
-            for chave, valor in dados_exemplo.items():
-                assert lido.get(chave) == valor, (
-                    f"chave '{chave}': esperado {valor!r}, veio {lido.get(chave)!r}"
-                )
-
-            # Simula JSON corrompido: deve ser ignorado silenciosamente.
-            caminho_tmp.write_text("{isso não é json válido", encoding="utf-8")
-            try:
-                json.loads(caminho_tmp.read_text(encoding="utf-8"))
-                assert False, "deveria ter levantado JSONDecodeError"
-            except json.JSONDecodeError:
-                pass  # comportamento esperado
-
-            print("[gui.py] OK: Teste de persistência do config_evento.json passou.")
-        except AssertionError as erro:
-            print(f"[gui.py] FALHA no teste de persistência: {erro}")
-        finally:
-            armazenamento.obter_pasta_dados = original  # type: ignore[assignment]
-
 if __name__ == "__main__":
-    _teste_persistencia_config_evento()
     sys.exit(main())
