@@ -1,0 +1,6 @@
+# Dependências de desenvolvimento e empacotamento.
+# Instalação:  python -m pip install -r requirements-dev.txt
+#
+# Estas bibliotecas NÃO são necessárias para rodar o programa
+# (python main.py) — apenas para construir o executável.
+pyinstaller>=6.0
