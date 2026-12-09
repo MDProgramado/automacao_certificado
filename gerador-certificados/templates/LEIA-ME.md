@@ -1,9 +1,85 @@
 # Modelos base do certificado
 
-Os templates são **arquivos PDF**. Coloque-os nesta pasta:
+Os templates são **arquivos PDF**. Os que estão nesta pasta vão embutidos no
+`.exe` e são copiados para a pasta de modelos do usuário na primeira
+execução. Os modelos do dia a dia entram pela interface (aba **Importar
+modelo**), não por aqui.
 
-- `evento_2026.pdf` (A4 paisagem: 842 × 595 pt)
-- `palestra_julho.pdf`
+---
+
+## Convenção de marcadores (jeito recomendado)
+
+Escreva no PDF o texto final, com cada parte variável **entre colchetes**,
+no lugar, fonte, tamanho e cor em que deve sair:
+
+```
+Certificamos que [Nome do Participante] participou da palestra [Palestra],
+realizada em [Data do evento], com carga horária de [Carga horária].
+[Cidade], [Data de emissão]
+[Nome e Cargo do Coordenador]
+```
+
+| Campo (seletor na importação) | Placeholder | Marcadores que o programa já reconhece |
+|---|---|---|
+| nome | `{nome}` | `[Nome]`, `[Nome do Participante]`, `[Nome completo]` |
+| palestra | `{palestra}` | `[Palestra]`, `[Título da Palestra]` |
+| data do evento | `{data_evento}` | `[Data do evento]`, `[Data da palestra]` |
+| carga horária | `{carga_horaria}` | `[Carga horária]` |
+| data de emissão | `{data_emissao}` | `[Data de emissão]` |
+| coordenador | `{coordenador}` | `[Coordenadora]`, `[Nome do coordenador]` |
+| cargo | `{cargo_coordenador}` | `[Cargo]` |
+| coordenador e cargo | `{coordenador_e_cargo}` | `[Nome e Cargo do Coordenador]` (vira "Nome - Cargo") |
+| cidade | `{cidade}` | `[Cidade]` |
+| projeto | `{projeto}` | `[Projeto]`, `[Nome do Projeto]` |
+| ignorar | — | qualquer um: o texto fica como está no PDF |
+
+Regras:
+
+- O texto do marcador é livre; a sugestão é só um ponto de partida e pode
+  ser trocada no seletor. Cada troca é salva na hora no `.json`.
+- Um marcador pode quebrar de linha (`[Nome do` / `Participante]`).
+- Linhas vizinhas com a mesma fonte, tamanho e cor formam um parágrafo, que
+  é reescrito inteiro e reflui com o nome real. Negrito e itálico no meio da
+  frase são preservados.
+- O marcador é removido por **redação** (`PDF_REDACT_IMAGE_NONE`): sai o
+  texto, ficam imagens e desenhos do fundo. Nada de retângulo branco.
+- Nome que não cabe: a fonte do parágrafo diminui até **70%**; abaixo
+  disso o certificado daquela pessoa falha com mensagem clara (o piso fica
+  em `escala_minima` no `.json` do bloco, se precisar mudar).
+- Fontes: o programa procura a fonte do PDF em `fontes/` da pasta de dados
+  (pelo nome do arquivo ou pelo nome interno) e nas fontes do sistema. Sem
+  ela, a tela de importação avisa e usa Helvetica (ou Times, se serifada).
+  Copie os `.ttf`/`.otf` do modelo para `fontes/` para o resultado ficar
+  idêntico.
+- Sem nenhum marcador, o programa abre o editor de posições (schemas v1/v2
+  abaixo continuam valendo).
+
+O `.json` gerado é um schema v2 com `"origem": "marcadores"`, blocos do tipo
+`paragrafo` com `"formato": "html"` e um mapa `"marcadores"` com a escolha de
+cada um.
+
+---
+
+## Onde ficam os arquivos do usuário
+
+| Sistema | Pasta de dados |
+|---|---|
+| Windows | `%APPDATA%\GeradorCertificados\` |
+| macOS | `~/Library/Application Support/GeradorCertificados/` |
+| Linux | `~/.config/GeradorCertificados/` |
+
+Dentro dela: `modelos/` (PDF + JSON), `fontes/`, `saida/<AAAA-MM-DD_HHMM_evento>/`,
+`assinaturas/`, `config_evento.json`. A variável de ambiente
+`GERADOR_CERTIFICADOS_DADOS` troca a pasta (usada pelos testes).
+
+## Gerar o `.exe`
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+```
+
+Saída em `dist\GeradorCertificados\`. Detalhes no README, seção "Como
+construir o executável".
 
 ## Unidades: PONTOS, não pixels
 

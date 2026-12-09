@@ -57,12 +57,9 @@ if not exist "assets\icone.ico" (
 echo.
 echo Construindo dist\GeradorCertificados\ ...
 echo.
-python -m PyInstaller --noconfirm --onedir --windowed ^
-    --name "GeradorCertificados" ^
-    --icon assets\icone.ico ^
-    --exclude-module numba --exclude-module llvmlite ^
-    --hidden-import openpyxl --hidden-import PIL.ImageTk ^
-    --collect-submodules openpyxl main.py
+rem A receita (modo --onedir, dados embutidos, exclusoes) fica no .spec,
+rem versionado: o mesmo build sai do .bat, do .ps1 ou da linha de comando.
+python -m PyInstaller --noconfirm --clean GeradorCertificados.spec
 
 if errorlevel 1 (
     echo.

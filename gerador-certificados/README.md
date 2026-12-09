@@ -9,7 +9,7 @@
 ![PyMuPDF](https://img.shields.io/badge/PDF-PyMuPDF-00447C)
 ![Plataforma](https://img.shields.io/badge/plataforma-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
 ![Status](https://img.shields.io/badge/status-em%20produção-brightgreen)
-![Testes](https://img.shields.io/badge/testes-8%2F8%20smoke%20test-brightgreen)
+![Testes](https://img.shields.io/badge/testes-unittest%20%2B%20smoke%20test-brightgreen)
 
 ---
 
@@ -32,6 +32,7 @@
 - [Início rápido](#início-rápido)
 - [Como construir o executável](#como-construir-o-executável)
 - [Formato da planilha](#formato-da-planilha)
+- [Preparar o modelo: marcadores entre colchetes](#preparar-o-modelo-marcadores-entre-colchetes)
 - [Onde ficam os arquivos](#onde-ficam-os-arquivos)
 - [Estrutura do projeto](#estrutura-do-projeto)
 - [Limitações conhecidas e roadmap](#limitações-conhecidas-e-roadmap)
@@ -61,16 +62,23 @@ Já foi usado em produção para gerar certificados reais das paradas do EQD.
 
 1. **Lê a planilha** (CSV ou XLSX), detectando automaticamente encoding
    (`utf-8-sig`, `utf-8`, `latin-1`) e separador (`,` ou `;`).
-2. **Limpa e valida os dados**: remove linhas sem nome/e-mail, deduplica por
-   (e-mail, palestra), padroniza a escrita dos nomes e filtra por presença.
-3. **Aplica o modelo**: escolhe o PDF de certificado, importa de qualquer
-   pasta do computador e mostra a miniatura.
+2. **Limpa e valida os dados**: remove linhas sem nome e repetições exatas
+   da mesma pessoa (e-mail + palestra + nome), padroniza a escrita dos nomes
+   (opcional), valida o formato do e-mail e filtra por presença.
+3. **Importa o modelo por marcadores**: no PDF padrão, os campos são
+   escritos entre colchetes (`[Nome do Participante]`); o programa os
+   encontra, sugere o campo de cada um e guarda o mapeamento sozinho.
 4. **Gera em lote**: um PDF por participante, com barra de progresso,
    log detalhado e botão de cancelamento.
-5. **Deixa conferir antes**: pré-visualização de 1 certificado ou de 5
-   aleatórios, além de um editor visual de posição/tamanho/cor dos campos.
-6. **Nunca apaga o que você fez**: arquivos existentes não são sobrescritos,
-   e o programa roda 100% offline.
+5. **Deixa conferir antes**: antes do lote, a janela "Conferir antes de
+   gerar" mostra a frase do certificado com o nome mais longo e a tabela
+   nome na planilha → nome no certificado, e-mail e status (ok / sem e-mail
+   / e-mail inválido / duplicado), com correção na hora. Há também a
+   pré-visualização de 1 ou 5 certificados e o editor visual de campos.
+6. **Organiza cada execução**: cada lote vai para
+   `saida/AAAA-MM-DD_HHMM_<evento>/`; gerar de novo na mesma pasta substitui
+   o arquivo, e o sufixo `_2` só aparece para duas pessoas diferentes com o
+   mesmo nome no mesmo lote.
 7. **Cuida da primeira execução**: cria um modelo de exemplo embutido
    quando a pasta de modelos está vazia, abre uma janela de boas-vindas
    com os três passos (uma única vez, lembrada por um marcador) e traz
@@ -318,11 +326,14 @@ não só na cabeça de quem escreveu.
 ## Testes
 
 ```bash
-python -m tests.smoke_test
+python -m unittest discover -s tests -t .   # testes unitários (tests/test_*.py)
+python -m tests.smoke_test                  # fluxo inteiro, 8 etapas, exit 0/1
 ```
 
-Um único comando roda o **fluxo inteiro**, sem pytest, com exit code
-`0`/`1` (CI-friendly):
+Os dois usam só a biblioteca padrão + as dependências do programa, e apontam
+a pasta de dados para uma pasta temporária (`GERADOR_CERTIFICADOS_DADOS`):
+nunca tocam nos modelos, certificados ou dados reais do usuário. Todos os
+nomes e e-mails dos testes são fictícios.
 
 ```
 [1/8] Ambiente: pastas e modelo disponível ... OK
@@ -331,29 +342,17 @@ Um único comando roda o **fluxo inteiro**, sem pytest, com exit code
 [4/8] Geração unitária: nome dentro do PDF ... OK
 [5/8] Geração em lote: resultados e progresso ... OK
 [6/8] União: PDF único com todas as páginas ... OK
-[7/8] Sobrescrita: sufixo _2 sem apagar o original ... OK
+[7/8] Sobrescrita: substitui; _2 só para homônimos ... OK
 [8/8] Limpeza: remover tudo o que o teste criou ... OK
-
-8/8 etapas OK em 0.8s
 ```
 
-Características:
-
-- **Não aborta no primeiro erro** — mostra todas as falhas de uma vez.
-- **Verifica o conteúdo, não só a existência**: confere o texto *dentro* do
-  PDF via `page.get_text()`.
-- **Idempotente e autolimpável**: cria apenas arquivos com prefixo `_`
-  (invisíveis na listagem da GUI) e remove tudo ao final — inclusive quando
-  interrompido.
-- **Determinístico**: CSVs e PDFs sintéticos gerados no momento.
-
-Verificação rápida de cada camada, sem abrir a interface:
-
-```bash
-python -m src.dados        # leitura e tratamento da planilha
-python -m src.templates    # modelos, metadados, fontes e prévia
-python -m src.gerador      # geração de certificados e união
-```
+| Arquivo | O que cobre |
+|---|---|
+| `tests/test_dados.py` | planilha com duas palestras, sem coluna de palestra |
+| `tests/test_gerador.py` | pares (participante, caminho), pasta por execução, sobrescrita |
+| `tests/test_marcadores.py` | modelo sintético com fundo colorido: detecção de marcadores (inclusive quebrados), negrito inline, nenhum `[` na saída, pixels do fundo intactos, nome longo reduzido até o piso de 70% |
+| `tests/test_revisao.py` | e-mail válido, padronização opcional, duplicados avisados, recorte da frase, `otimizar_modelo` |
+| `tests/manual_*.py` | verificações que abrem janelas ou imprimem demonstrações (`python -m tests.manual_gui_revisao`, etc.) |
 
 ---
 
@@ -367,7 +366,7 @@ python -m src.gerador      # geração de certificados e união
 | Dados | pandas, openpyxl |
 | Imagens/preview | Pillow |
 | Persistência | JSON + arquivos em disco (sem banco) |
-| Testes | smoke test em stdlib + deps de produção |
+| Testes | unittest + smoke test, stdlib + deps de produção |
 | Redes/serviços | nenhum — 100% offline |
 
 ---
@@ -395,10 +394,11 @@ vem fora do pacote padrão: `sudo apt install python3-tk`.
 | Comando | O que faz |
 |---|---|
 | `python main.py` | Abre a interface |
+| `python -m unittest discover -s tests -t .` | Testes unitários |
 | `python -m tests.smoke_test` | Teste de fumaça de 8 etapas (exit 0/1) |
-| `python -m src.dados` | Demo do pipeline de planilha |
-| `python -m src.templates` | Demo dos modelos e preview |
-| `python -m src.gerador` | Demo da geração e união |
+| `python -m tests.manual_dados` | Demo do pipeline de planilha |
+| `python -m tests.manual_templates` | Demo dos modelos e preview |
+| `python -m tests.manual_gerador` | Demo da geração e união |
 | `python calibrar_eqd.py` | Recalibra o JSON do modelo EQD a partir do PDF real |
 | `GERADOR_DEBUG=1 python main.py` | Log detalhado no console |
 | `python -X utf8 main.py` | Workaround para acentos quebrados no terminal |
@@ -417,52 +417,49 @@ python -m pip install -r requirements.txt       # dependências do programa
 python -m pip install -r requirements-dev.txt   # PyInstaller, só para o build
 ```
 
-### Passo a passo
+### Passo a passo (Windows)
 
-**1. Gere o ícone** (uma única vez por clone — o arquivo não versiona):
-
-```bash
-python scripts/gerar_icone.py
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 ```
 
-**2. Rode o build:**
+ou, com dois cliques / no `cmd`, `scripts\build.bat`. O `build.ps1` roda os
+testes antes (pule com `-PularTestes`), gera o ícone se faltar, empacota com
+`GeradorCertificados.spec` e copia `instalar_atalho.bat`, `icone.ico` e
+`leia-me_distribuicao.txt` para `dist\GeradorCertificados\`. No
+Linux/macOS: `./scripts/build.sh`.
 
-```bat
-scripts\build.bat        :: Windows
-```
+O resultado é `dist/GeradorCertificados/GeradorCertificados.exe` ao lado da
+pasta `_internal/` (cerca de 160 MB no total).
 
-```bash
-./scripts/build.sh       :: Linux / macOS
-```
+### A receita: `GeradorCertificados.spec`
 
-O script cuida de tudo: gera o ícone se ele faltar, roda o PyInstaller com
-os parâmetros certos e copia `instalar_atalho.bat`, `icone.ico` e
-`leia-me_distribuicao.txt` para a pasta de distribuição.
+O `.spec` é versionado e é a fonte única do build
+(`python -m PyInstaller --noconfirm GeradorCertificados.spec`).
 
-**3. O resultado fica em `dist/GeradorCertificados/`** — o `.exe` ao lado
-da pasta `_internal/` com todas as bibliotecas.
-
-### O comando bruto, por trás do script
-
-```bash
-python -m PyInstaller --noconfirm --onedir --windowed ^
-  --name "GeradorCertificados" ^
-  --icon assets/icone.ico ^
-  --exclude-module numba --exclude-module llvmlite ^
-  --hidden-import openpyxl --hidden-import PIL.ImageTk ^
-  --collect-submodules openpyxl main.py
-```
-
-No Linux/macOS, troque `^` por `\` (ou escreva em uma linha contínua).
-
-Por que esses parâmetros:
-
-| Parâmetro | Motivo |
+| Escolha | Motivo |
 |---|---|
-| `--onedir` | Abre mais rápido que `--onefile` (não extrai tudo para um temp a cada start), sofre menos falsos positivos do Windows Defender e é mais fácil de depurar — a pasta `_internal/` abre num editor. |
-| `--windowed` | Sem janela de console. O log da aplicação continua visível na aba de registro da própria interface. |
-| `--exclude-module numba --exclude-module llvmlite` | O pandas os cita opcionalmente; sem eles o build é menor e bem mais rápido, e nada do que o programa usa depende deles. |
-| `--hidden-import openpyxl` | O pandas importa o leitor de Excel dinamicamente — a análise estática do PyInstaller sozinha não o enxerga. |
+| modo `--onedir` | O `--onefile` se descompacta em `%TEMP%` a cada execução. O `--onedir` roda da própria pasta: abre mais rápido, sofre menos falsos positivos de antivírus e **não grava nada na pasta temporária**. |
+| sem console (`console=False`) | O log aparece na aba de registro da interface. |
+| `templates/` embutido como dado | Lido com `caminhos.recurso()` (que usa `sys._MEIPASS` no `.exe`) e copiado para a pasta de modelos do usuário na primeira execução. |
+| equivalente a `--collect-data sv_ttk` | Coleta os arquivos do tema se o pacote estiver instalado. Hoje a interface usa o tema `clam` do próprio Tk e não importa o `sv_ttk`, então nada muda no `.exe`. |
+| `collect_submodules("openpyxl")`, `PIL.ImageTk` | O pandas importa o leitor de Excel dinamicamente; a análise estática não o enxerga. |
+| `excludes` (numba, llvmlite, matplotlib...) | Dependências opcionais do pandas que o programa não usa. |
+
+**Nada é gravado ao lado do `.exe` nem em `%TEMP%`**: tudo o que o programa
+grava (modelos, fontes, certificados, prévias, configurações) vai para a
+[pasta de dados do usuário](#onde-ficam-os-arquivos). As prévias usam uma
+subpasta dela, e não a pasta temporária do sistema.
+
+**Tamanho e o pandas.** pandas + numpy (com pytz e dateutil) ocupam cerca de
+46 MB dos ~160 MB. Trocar o pandas por `csv` + `openpyxl` reduziria o
+pacote em ~29%, mas exige reescrever o `src/dados.py`, que é todo apoiado
+em DataFrames. Fica como sugestão para uma versão futura.
+
+### Teste numa máquina sem Python
+
+Antes de distribuir uma versão nova, siga o
+[checklist de teste manual](docs/checklist_teste_exe.md).
 
 ### Como distribuir
 
@@ -496,8 +493,46 @@ Bruno Costa;bruno@exemplo.com;Python para Todos;S
 Carla Nunes;;Python para Todos;Sim
 ```
 
-Neste exemplo, Ana, João e Bruno recebem certificado. Carla é descartada por
-não ter e-mail.
+Neste exemplo, Ana, João e Bruno recebem certificado. Carla aparece na
+conferência como "sem e-mail", desmarcada: dá para digitar o e-mail ali
+mesmo e incluí-la. Pessoas diferentes com o mesmo e-mail continuam na lista,
+marcadas como "duplicado"; só a repetição exata da mesma pessoa (mesmo nome,
+e-mail e palestra) é descartada, e o registro diz quantas foram.
+
+---
+
+## Preparar o modelo: marcadores entre colchetes
+
+O jeito mais simples de usar um certificado novo é escrever, no próprio PDF
+(no Canva, Word, Illustrator...), o texto final com os campos variáveis
+**entre colchetes**, no lugar e no estilo em que devem sair:
+
+```
+Certificamos que [Nome do Participante] participou da palestra [Palestra],
+realizada em [Data do evento], com carga horária de [Carga horária].
+
+[Cidade], [Data de emissão]
+[Nome e Cargo do Coordenador]
+```
+
+Na aba **Importar modelo**, escolha o PDF: cada marcador vira uma linha com
+um seletor (nome, palestra, data do evento, carga horária, data de emissão,
+coordenador, cargo, coordenador e cargo, cidade, projeto ou *ignorar*). O
+programa sugere o campo pelo texto do marcador, e cada troca é salva na hora
+no `.json` ao lado do PDF.
+
+- O texto em volta (fonte, tamanho, cor, alinhamento, negrito no meio da
+  frase) é preservado; o marcador é **apagado de verdade** do PDF (redação),
+  sem retângulo branco por cima — fundos coloridos e imagens ficam intactos.
+- Um marcador quebrado em duas linhas conta como um só.
+- Nomes longos: a fonte do parágrafo diminui até 70% do tamanho original;
+  abaixo disso, aquele certificado falha com uma mensagem clara.
+- Fontes: se a fonte do modelo estiver em `fontes/` (pasta de dados) ou
+  instalada no sistema, é usada; senão a tela de importação avisa e mostra
+  a substituta (Helvetica/Times).
+- Sem nenhum marcador no PDF, o programa abre o editor de posições.
+
+Detalhes do formato em [`templates/LEIA-ME.md`](templates/LEIA-ME.md).
 
 ---
 
@@ -515,14 +550,17 @@ projeto — é o que permite distribuir como `.exe`.
 
 | Dentro dela | Conteúdo |
 |---|---|
-| `modelos/` | PDFs de modelo e seus `.json` de metadados |
-| `saida/` | certificados gerados |
+| `modelos/` | PDFs de modelo e seus `.json` de metadados (o original de um modelo otimizado fica como `_original_<nome>.pdf`) |
+| `saida/` | certificados gerados, uma subpasta por execução (`AAAA-MM-DD_HHMM_<evento>/`) |
 | `fontes/` | fontes `.ttf`/`.otf`/`.ttc` importadas |
 | `assinaturas/` | imagem da assinatura |
 | `config_evento.json` | dados do evento (cache local, nunca sai da máquina) |
 | `recentes.json` | último arquivo usado em cada campo |
 
 Desinstalar = apagar a pasta. Backup = copiar a pasta.
+
+Para testar sem mexer nos seus dados, aponte a pasta para outro lugar com a
+variável de ambiente `GERADOR_CERTIFICADOS_DADOS` (é o que os testes fazem).
 
 ---
 
@@ -531,12 +569,14 @@ Desinstalar = apagar a pasta. Backup = copiar a pasta.
 ```
 gerador-certificados/
 ├── main.py                  # entrada: logging, pastas, erros, exit codes
+├── GeradorCertificados.spec # receita do PyInstaller (--onedir)
 ├── requirements.txt         # deps de runtime, com o "porquê" de cada uma
 ├── requirements-dev.txt     # PyInstaller — só para empacotar
 ├── calibrar_eqd.py          # calibra o JSON do modelo EQD no PDF real
 ├── .gitignore               # build/, dist/, dados locais, assets gerados
 ├── scripts/
-│   ├── build.bat            # build Windows (PyInstaller --onedir)
+│   ├── build.ps1            # build Windows: testes + PyInstaller + cópias
+│   ├── build.bat            # build Windows (mesmo .spec)
 │   ├── build.sh             # build Linux/macOS
 │   ├── gerar_icone.py       # gera assets/icone.ico com Pillow
 │   └── instalar_atalho.bat  # atalho no Desktop (vai junto no dist)
@@ -544,19 +584,24 @@ gerador-certificados/
 │   ├── icone.ico            # gerado pelo script, fora do git
 │   └── leia-me_distribuicao.txt  # LEIA-ME que vai no dist
 ├── src/
-│   ├── armazenamento.py     # caminhos graváveis + migração (camada 0)
+│   ├── caminhos.py          # recurso() (embutidos) e dados_usuario()
+│   ├── armazenamento.py     # pastas graváveis + migração (camada 0)
 │   ├── dados.py             # leitura/limpeza/validação da planilha
-│   ├── templates.py         # modelos, metadados v1/v2, fontes, preview
+│   ├── revisao.py           # regras da conferência antes de gerar
+│   ├── marcadores.py        # detecção de [marcadores], redação, HTML
+│   ├── templates.py         # modelos, metadados v1/v2, fontes, otimização
 │   ├── gerador.py           # escrita dos PDFs, lote, união, progresso
 │   ├── exemplo.py           # modelo de exemplo do 1º uso + texto da ajuda
-│   └── gui.py               # interface Tkinter (2 abas)
+│   ├── gui.py               # interface Tkinter (abas Gerar/Importar/Editar)
+│   ├── gui_importar.py      # aba "Importar modelo"
+│   └── gui_revisao.py       # janela "Conferir antes de gerar"
 ├── tests/
-│   └── smoke_test.py        # 8 etapas, stdlib-only, exit 0/1
-├── templates_backup_migrado/  # modelo EQD + LEIA-ME do formato JSON
-│   ├── Certificado eqd.pdf
-│   ├── Certificado eqd.json
-│   └── LEIA-ME.md           # documentação do formato dos metadados
-├── saida/                   # pasta de saída (dev mode)
+│   ├── test_*.py            # unittest
+│   ├── manual_*.py          # verificações manuais/demonstrações
+│   └── smoke_test.py        # 8 etapas, exit 0/1
+├── templates/               # modelo padrão embutido + LEIA-ME do formato
+├── docs/
+│   └── checklist_teste_exe.md  # teste manual do .exe sem Python
 └── dist/                    # saída do build (fora do git)
 ```
 
@@ -573,6 +618,8 @@ Listar limitações com clareza faz parte do projeto:
   apenas uma coluna usada para deduplicação, e a assinatura é uma imagem.
 - A planilha é lida inteira na memória; dezenas de milhares de linhas podem
   ficar lentas.
+- O `.exe` tem ~160 MB; ~46 MB são pandas/numpy (ver
+  [Como construir o executável](#como-construir-o-executável)).
 - Não há CI configurado (o smoke test já roda com exit code pronto para
   GitHub Actions).
 
