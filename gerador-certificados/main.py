@@ -3,7 +3,11 @@ main.py
 Ponto de entrada do gerador de certificados.
 
 Responsabilidades:
-    - garantir que as pastas `templates/` e `saida/` existam;
+    - preparar a pasta de dados do usuário (e as subpastas `modelos/`,
+      `saida/`, `fontes/` e `assinaturas/`), migrando o que já existia na
+      pasta `templates/` do projeto;
+    - garantir o modelo de exemplo da primeira execução (só quando a pasta
+      de modelos está vazia);
     - configurar o logging em stderr (INFO, ou DEBUG com `GERADOR_DEBUG=1`);
     - iniciar a interface por `src.gui.iniciar_app()`;
     - traduzir qualquer falha em uma mensagem compreensível, sem esconder o
@@ -25,13 +29,14 @@ import os
 import sys
 from pathlib import Path
 
-# A raiz do projeto: a pasta que contém `main.py`. Todas as pastas e o
-# `import` de `src` são resolvidos a partir daqui, para o programa funcionar
-# independente do diretório atual.
-RAIZ_PROJETO = Path(__file__).resolve().parent
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-# Pastas que o programa usa e que não podem faltar.
-PASTAS_OBRIGATORIAS = ("templates", "saida")
+from src import armazenamento  # noqa: E402 - import após o ajuste do caminho
+
+# A raiz do projeto: a pasta que contém `main.py`. Serve ao `import` de `src`,
+# para o programa funcionar independente do diretório atual.
+RAIZ_PROJETO = Path(__file__).resolve().parent
 
 # Nível de log padrão; `GERADOR_DEBUG=1` sobe para DEBUG.
 NIVEL_PADRAO = logging.INFO
@@ -75,29 +80,31 @@ def _configurar_logging() -> None:
         log.debug("GERADOR_DEBUG=1: log detalhado ativado.")
 
 
-def _garantir_pastas() -> list[Path]:
+def _preparar_dados() -> Path:
     """
-    Cria `templates/` e `saida/` se ainda não existirem.
+    Cria a pasta de dados do usuário e suas subpastas.
+
+    A pasta de dados fica fora do projeto de propósito: num `.exe` empacotado
+    com PyInstaller, a pasta de instalação é somente-leitura e o conteúdo ao
+    lado do executável é extraído para um diretório temporário a cada start.
+    Ver `src.armazenamento` para os caminhos por sistema operacional.
+
+    A chamada a `obter_pasta_modelos()` também dispara a migração do
+    `templates/` antigo, que é renomeado para `templates_backup_migrado/`.
 
     Returns:
-        list[Path]: As pastas garantidas, na ordem de `PASTAS_OBRIGATORIAS`.
+        Path: A pasta de dados, com as subpastas já criadas.
 
     Raises:
         OSError: Se o sistema não permitir criar a pasta (permissão, disco).
     """
-    criadas: list[Path] = []
+    pasta = armazenamento.obter_pasta_dados()
+    log.info("Pasta de dados: %s", pasta)
 
-    for nome in PASTAS_OBRIGATORIAS:
-        pasta = RAIZ_PROJETO / nome
-        criada_agora = not pasta.is_dir()
-        pasta.mkdir(parents=True, exist_ok=True)
-        criadas.append(pasta)
-        if criada_agora:
-            log.info("Pasta criada: %s", pasta)
-        else:
-            log.debug("Pasta já existia: %s", pasta)
+    modelos = armazenamento.obter_pasta_modelos()
+    log.debug("Pasta de modelos: %s", modelos)
 
-    return criadas
+    return pasta
 
 
 def _mostrar_erro(erro: BaseException) -> None:
@@ -140,13 +147,18 @@ def main() -> int:
     _configurar_logging()
 
     try:
-        _garantir_pastas()
+        _preparar_dados()
     except OSError as erro:
-        # Sem as pastas o programa não serve para nada, e nem dá para abrir a
-        # janela para avisar: o erro vai direto para o console.
-        log.exception("Não foi possível preparar as pastas do projeto.")
-        print(f"[ERRO] Falha ao criar as pastas do projeto: {erro}", file=sys.stderr)
+        # Sem a pasta de dados o programa não serve para nada, e nem dá para
+        # abrir a janela para avisar: o erro vai direto para o console.
+        log.exception("Não foi possível preparar a pasta de dados do usuário.")
+        print(f"[ERRO] Falha ao criar a pasta de dados do usuário: {erro}", file=sys.stderr)
         return 1
+
+    # Modelo de exemplo do primeiro uso: criado só se a pasta de modelos
+    # estiver vazia. A função já engole a falha e registra em stderr — um
+    # exemplo perdido não pode impedir a interface de abrir.
+    armazenamento.garantir_modelo_exemplo()
 
     try:
         # O `import` fica dentro do `try` de propósito: uma dependência

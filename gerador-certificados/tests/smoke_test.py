@@ -11,8 +11,9 @@ Regras de conduta do teste:
     - Não aborta no primeiro erro. Cada etapa é registrada como OK ou FALHA e
       o teste continua, para que uma execução mostre TODAS as falhas de uma vez.
     - Códigos de saída: 0 se tudo passou, 1 se alguma etapa falhou.
-    - Nada é criado fora de `saida/` e `templates/`, e tudo o que for criado é
-      removido no final — inclusive quando o teste é interrompido.
+    - Nada é criado fora das pastas de modelos e de saída (que ficam na pasta
+      de dados do usuário), e tudo o que for criado é removido no final —
+      inclusive quando o teste é interrompido.
 
 Etapas:
     1. Ambiente        — pastas do projeto e modelo disponível
@@ -45,7 +46,7 @@ if str(RAIZ_PROJETO) not in sys.path:
 
 import pymupdf  # noqa: E402 - import após o ajuste do caminho, por necessidade
 
-from src import dados, gerador, templates  # noqa: E402
+from src import armazenamento, dados, gerador, templates  # noqa: E402
 from src.dados import Participante  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -64,17 +65,19 @@ TEMPO_MAXIMO = 30.0
 TENTATIVAS_REMOCAO = 5
 INTERVALO_REMOCAO = 0.3
 
-# Pastas do projeto.
-PASTA_TEMPLATES = RAIZ_PROJETO / "templates"
-PASTA_SAIDA = RAIZ_PROJETO / "saida"
+# Pastas usadas pelo teste: as do programa (pasta de dados do usuário), e não
+# as do projeto. Assim o teste roda igual em desenvolvimento e num `.exe`.
+PASTA_TEMPLATES = armazenamento.obter_pasta_modelos()
+PASTA_SAIDA = armazenamento.obter_pasta_saida_padrao()
 
-# Modelo sintético, criado só quando `templates/` está vazia. O prefixo `_`
-# faz o arquivo ser ignorado por `templates.listar_modelos()`, então ele nunca
-# aparece na interface nem em uma listagem normal.
+# Modelo sintético, criado só quando a pasta de modelos está vazia. O prefixo
+# `_` faz o arquivo ser ignorado por `templates.listar_modelos()`, então ele
+# nunca aparece na interface nem em uma listagem normal.
 NOME_MODELO_SINTETICO = "_smoke.pdf"
 
-# Planilha de mentira, gravada dentro de `saida/` porque `dados.carregar_csv`
-# trabalha com arquivos (e nada é criado fora de `saida/` ou `templates/`).
+# Planilha de mentira, gravada dentro da pasta de saída porque
+# `dados.carregar_csv` trabalha com arquivos (e nada é criado fora das pastas
+# do programa).
 NOME_CSV_FALSO = "_smoke_participantes.csv"
 
 # PDF único do teste de união.
@@ -329,7 +332,7 @@ def _texto_centralizado(
 
 def _criar_pdf_sintetico(caminho: Path) -> None:
     """
-    Gera um PDF de modelo A4 paisagem, para quando `templates/` está vazia.
+    Gera um PDF de modelo A4 paisagem, para quando a pasta de modelos está vazia.
 
     O arquivo tem moldura, um título e marcadores `{{campo}}`: o gerador
     escreve os textos por cima, e o `{{nome}}` sozinho já permite conferir a
@@ -488,13 +491,16 @@ class SmokeTest:
         modelos = templates.listar_modelos()
         if modelos:
             self._caminho_modelo = PASTA_TEMPLATES / modelos[0]
-            return f"{len(modelos)} modelo(s) em templates/; usando '{modelos[0]}'"
+            return f"{len(modelos)} modelo(s) na pasta de modelos; usando '{modelos[0]}'"
 
         caminho = PASTA_TEMPLATES / NOME_MODELO_SINTETICO
         _criar_pdf_sintetico(caminho)
         self.criado_por_mim.add(caminho)
         self._caminho_modelo = caminho
-        return f"templates/ estava vazia; criado o modelo sintético {NOME_MODELO_SINTETICO}"
+        return (
+            "a pasta de modelos estava vazia; criado o modelo sintético "
+            f"{NOME_MODELO_SINTETICO}"
+        )
 
     # -- Etapa 2 ---------------------------------------------------------
     def _etapa2_dados(self) -> str:
@@ -591,7 +597,7 @@ class SmokeTest:
         if not caminho.is_file():
             raise FalhaEtapa(f"o PDF não foi criado: {caminho}")
         if caminho.parent.resolve() != PASTA_SAIDA.resolve():
-            raise FalhaEtapa(f"o PDF foi gravado fora de saida/: {caminho}")
+            raise FalhaEtapa(f"o PDF foi gravado fora da pasta de saída: {caminho}")
 
         texto = _texto_da_primeira_pagina(caminho)
         if participante.nome not in texto:
@@ -759,14 +765,14 @@ class SmokeTest:
             if alvo.exists():
                 limpar(alvo)
 
-        # Varredura final: qualquer PDF, CSV ou pasta que tenha aparecido em
-        # saida/ e não estava na fotografia inicial.
+        # Varredura final: qualquer PDF, CSV ou pasta que tenha aparecido na
+        # pasta de saída e não estava na fotografia inicial.
         for atual in sorted(_fotografia(PASTA_SAIDA), key=lambda p: len(str(p)), reverse=True):
             if atual in self.antes_saida:
                 continue
             limpar(atual)
 
-        # Em templates/, só o modelo sintético é nosso.
+        # Na pasta de modelos, só o modelo sintético é nosso.
         for atual in sorted(_fotografia(PASTA_TEMPLATES), key=lambda p: len(str(p)), reverse=True):
             if atual in self.antes_templates:
                 continue
@@ -780,7 +786,13 @@ class SmokeTest:
         if removidos:
             print("Arquivos removidos:")
             for alvo in removidos:
-                print(f"  - {alvo.relative_to(RAIZ_PROJETO)}")
+                # Os arquivos moram na pasta de dados do usuário, que fica fora
+                # do projeto: o caminho é impresso inteiro quando não dá para
+                # encurtá-lo em relação à raiz do projeto.
+                try:
+                    print(f"  - {alvo.relative_to(RAIZ_PROJETO)}")
+                except ValueError:
+                    print(f"  - {alvo}")
 
         if pendentes:
             raise FalhaEtapa(

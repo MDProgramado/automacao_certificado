@@ -38,7 +38,7 @@ Metadados
           "dpi_aproximado": 300
         }
 
-    **Schema v2** (blocos — parágrafos inline e linhas):
+    **Schema v2** (blocos — parágrafos inline, linhas e imagens):
         {
           "versao": 2,
           "blocos": {
@@ -57,6 +57,13 @@ Metadados
               "x": 421, "y": 520, "ancora": "center",
               "texto": "{cidade}, {data_emissao}",
               "fonte": "tiro", "tamanho": 12, "cor": "#000000"
+            },
+            "assinatura": {
+              "tipo": "imagem",
+              "caminho": "assinaturas/assinatura_coordenador.png",
+              "x": 421, "y": 400, "largura": 180,
+              "ancora": "center",
+              "opacidade": 1.0
             }
           }
         }
@@ -78,6 +85,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import pymupdf
+
+from .armazenamento import obter_pasta_fontes, obter_pasta_modelos
 
 # Extensão aceita como modelo base. Nesta arquitetura, só PDF.
 EXTENSOES_MODELO = (".pdf",)
@@ -123,7 +132,9 @@ FONTES_INTERNAS_PYMUPDF = frozenset({"helv", "tiro", "cour", "symb", "zadb"})
 # Extensões de fonte aceitas em `resolver_fonte`.
 EXTENSOES_FONTE = (".ttf", ".otf", ".ttc")
 
-# Caminho (relativo a templates/) para fontes personalizadas.
+# Nome da subpasta de fontes dentro da pasta de modelos. Mantido por
+# compatibilidade com mensagens antigas; a pasta real de fontes é a da pasta
+# de dados do usuário (ver `armazenamento.obter_pasta_fontes`).
 SUBPASTA_FONTES = "fontes"
 
 # Regex para ignorar arquivos ocultos (ponto no início do nome).
@@ -327,6 +338,35 @@ def _normalizar_alinhamento(alinhamento: Any) -> str:
     return "justify"  # padrão para parágrafos de certificado
 
 
+def _normalizar_mascara(cfg: Any) -> list[float] | None:
+    """
+    Normaliza a máscara opcional de um bloco (campo "mascara", schema v2).
+
+    A máscara é um retângulo `[x0, y0, x1, y1]` em pontos que o gerador
+    preenche de branco ANTES de escrever, servindo para apagar o texto
+    impresso do template naquela região — o caso clássico de um bloco "linha"
+    por cima de um placeholder como "[Nome e Cargo do Coordenador]".
+
+    O campo é OPCIONAL e a ausência é preservada: quando o JSON não traz
+    `mascara` (ou a traz inválida), a chave nem entra no bloco normalizado.
+    Preencher um default aqui apagaria arte do certificado sem ninguém pedir.
+
+    Args:
+        cfg: Dicionário de configuração do bloco.
+
+    Returns:
+        list[float] | None: Retângulo com 4 floats, ou None quando o campo
+        não existe ou não é uma lista/tupla de 4 números.
+    """
+    bruto = cfg.get("mascara")
+    if not isinstance(bruto, (list, tuple)) or len(bruto) < 4:
+        return None
+    try:
+        return [float(valor) for valor in bruto[:4]]
+    except (TypeError, ValueError):
+        return None
+
+
 def _normalizar_bloco_paragrafo(cfg: Any) -> dict[str, Any]:
     """
     Normaliza um bloco do tipo 'paragrafo' (schema v2).
@@ -335,6 +375,10 @@ def _normalizar_bloco_paragrafo(cfg: Any) -> dict[str, Any]:
     A ausência é preservada de propósito: o gerador usa a chave faltando como
     sinal para herdar fonte e cor do span do PDF original naquela região. Fillar
     um default aqui apagaria essa informação antes dela chegar ao gerador.
+
+    `mascara` (opcional) também só entra quando existe: retângulo a ser
+    pintado de branco no lugar do `retangulo`, para quem precisa apagar uma
+    área maior do que a caixa de texto — ver `_normalizar_mascara()`.
 
     Args:
         cfg: Dicionário de configuração do bloco.
@@ -367,6 +411,10 @@ def _normalizar_bloco_paragrafo(cfg: Any) -> dict[str, Any]:
     if _limpar_texto(cfg.get("cor")):
         bloco["cor"] = _normalizar_cor(cfg.get("cor"))
 
+    mascara = _normalizar_mascara(cfg)
+    if mascara is not None:
+        bloco["mascara"] = mascara
+
     return bloco
 
 
@@ -377,6 +425,10 @@ def _normalizar_bloco_linha(cfg: Any) -> dict[str, Any]:
 
     `fonte` e `cor` só entram no dicionário quando o JSON realmente os declara.
     Ver `_normalizar_bloco_paragrafo()` para o motivo.
+
+    `mascara` (opcional) só entra quando existe — ver `_normalizar_mascara()`.
+    É o campo que faz o bloco apagar o placeholder impresso do template (por
+    exemplo "[Nome e Cargo do Coordenador]") antes de escrever o texto novo.
 
     Args:
         cfg: Dicionário de configuração do bloco.
@@ -401,7 +453,47 @@ def _normalizar_bloco_linha(cfg: Any) -> dict[str, Any]:
     if _limpar_texto(cfg.get("cor")):
         bloco["cor"] = _normalizar_cor(cfg.get("cor"))
 
+    mascara = _normalizar_mascara(cfg)
+    if mascara is not None:
+        bloco["mascara"] = mascara
+
     return bloco
+
+
+def _normalizar_bloco_imagem(cfg: Any) -> dict[str, Any]:
+    """
+    Normaliza um bloco do tipo 'imagem' (schema v2).
+
+    É o bloco da assinatura (ou de qualquer logotipo) do certificado. O
+    caminho aceito é absoluto ou relativo à pasta de dados do usuário —
+    ver `armazenamento.obter_pasta_dados()` — e é preservado como está, sem
+    resolução aqui: quem resolve em tempo de geração é o gerador, porque o
+    mesmo JSON serve a qualquer máquina (o `.exe` de um colega não enxerga
+    o mesmo `C:\\` que a sua).
+
+    `opacidade` entra sempre no dicionário (padrão 1.0 = opaca) porque ela
+    não tem equivalente herdável: diferente de fonte e cor, o PDF original
+    não tem o que dizer sobre a transparência de uma imagem que não existe
+    nele.
+
+    Args:
+        cfg: Dicionário de configuração do bloco.
+
+    Returns:
+        dict[str, Any]: Bloco normalizado.
+    """
+    if not isinstance(cfg, dict):
+        cfg = {}
+
+    return {
+        "tipo": "imagem",
+        "caminho": _limpar_texto(cfg.get("caminho")),
+        "x": _numero(cfg.get("x"), 0.0),
+        "y": _numero(cfg.get("y"), 0.0),
+        "largura": max(1.0, _numero(cfg.get("largura"), 150.0)),
+        "ancora": _normalizar_ancora(cfg.get("ancora")),
+        "opacidade": min(1.0, max(0.0, _numero(cfg.get("opacidade"), 1.0))),
+    }
 
 
 def _normalizar_bloco(chave: str, cfg: Any) -> dict[str, Any]:
@@ -426,10 +518,12 @@ def _normalizar_bloco(chave: str, cfg: Any) -> dict[str, Any]:
         return _normalizar_bloco_paragrafo(cfg)
     if tipo == "linha":
         return _normalizar_bloco_linha(cfg)
+    if tipo == "imagem":
+        return _normalizar_bloco_imagem(cfg)
 
     raise ValueError(
         f"Tipo de bloco desconhecido em '{chave}': '{tipo}'. "
-        "Valores aceitos: 'paragrafo', 'linha'."
+        "Valores aceitos: 'paragrafo', 'linha', 'imagem'."
     )
 
 
@@ -756,20 +850,22 @@ def _pastas_fontes_sistema() -> list[Path]:
 # ---------------------------------------------------------------------------
 def obter_pasta_templates() -> Path:
     """
-    Retorna o caminho da pasta `templates/` do projeto.
+    Retorna a pasta de modelos do usuário.
+
+    Nome antigo mantido porque é o termo que todo o resto do código já usa.
+    A pasta em si é a `modelos/` dentro da pasta de dados do usuário
+    (`armazenamento.obter_pasta_modelos()`), e não mais a `templates/` do
+    projeto: num `.exe` empacotado com PyInstaller aquela pasta é somente
+    leitura e some a cada execução.
+
+    A pasta é sempre criada, então este função não levanta
+    `FileNotFoundError`. Os modelos chegam nela pela importação feita na
+    interface ou pela migração automática do primeiro start.
 
     Returns:
-        Path: Caminho absoluto da pasta de modelos.
-
-    Raises:
-        FileNotFoundError: Se a pasta não existir.
+        Path: Caminho absoluto da pasta de modelos, já criada.
     """
-    pasta = Path(__file__).resolve().parent.parent / "templates"
-
-    if not pasta.is_dir():
-        raise FileNotFoundError(f"Pasta de templates não encontrada: {pasta}")
-
-    return pasta
+    return obter_pasta_modelos()
 
 
 def criar_config_padrao(nome: str, largura: float, altura: float) -> dict[str, Any]:
@@ -1172,8 +1268,9 @@ def resolver_fonte(nome_logico: str) -> str:
         - Nome interno do PyMuPDF ("helv", "tiro", "cour", "symb", "zadb"),
           devolvido como está (minúsculo).
         - Caminho absoluto `.ttf`/`.otf`/`.ttc`, validado quanto à existência.
-        - Nome lógico de fonte ("arial", "DejaVuSans"), procurado primeiro em
-          `templates/fontes/` e depois nas fontes do sistema.
+        - Nome lógico de fonte ("arial", "DejaVuSans"), procurado primeiro na
+          pasta `fontes/` da pasta de dados do usuário e depois nas fontes do
+          sistema.
 
     Args:
         nome_logico: Valor do campo "fonte".
@@ -1205,8 +1302,8 @@ def resolver_fonte(nome_logico: str) -> str:
     base = caminho_relativo.stem.lower()
     sufixo = caminho_relativo.suffix.lower()
 
-    # 3) Pasta de fontes do projeto.
-    pasta_fontes = obter_pasta_templates() / SUBPASTA_FONTES
+    # 3) Pasta de fontes do usuário.
+    pasta_fontes = obter_pasta_fontes()
     if pasta_fontes.is_dir():
         for arquivo in sorted(pasta_fontes.rglob("*")):
             if not arquivo.is_file():
@@ -1239,7 +1336,7 @@ def resolver_fonte(nome_logico: str) -> str:
         f"Fonte não encontrada: '{nome}'\n"
         f"Tentado como fonte interna do PyMuPDF: {', '.join(sorted(FONTES_INTERNAS_PYMUPDF))}\n"
         f"Tentado como caminho relativo/absoluto: {nome}\n"
-        f"Tentado em templates/{SUBPASTA_FONTES}/\n"
+        f"Tentado na pasta de fontes do usuário: {pasta_fontes}\n"
         f"Tentado nas fontes do sistema: {tentados}"
     )
 

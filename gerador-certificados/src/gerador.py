@@ -5,12 +5,14 @@ Geração dos certificados a partir de um modelo (PDF) + lista de participantes.
 Fluxo
 -----
     1. Abrir a PRIMEIRA página do PDF modelo com `pymupdf.open`.
-    2. Escrever os campos/blocos do modelo com dados do participante.
-       - Schema v1 (`modelo.versao == 1`): `modelo.campos`, campos posicionais,
-         renderizados com `page.insert_text`.
-       - Schema v2 (`modelo.versao == 2`): `modelo.blocos`, onde cada bloco pode
-         ser do tipo "linha" (comportamento idêntico ao v1) ou "paragrafo" (texto
-         corrido com placeholders inline, renderizado com `page.insert_textbox`).
+     2. Escrever os campos/blocos do modelo com dados do participante.
+        - Schema v1 (`modelo.versao == 1`): `modelo.campos`, campos posicionais,
+          renderizados com `page.insert_text`.
+        - Schema v2 (`modelo.versao == 2`): `modelo.blocos`, onde cada bloco pode
+          ser do tipo "linha" (comportamento idêntico ao v1), "paragrafo" (texto
+          corrido com placeholders inline, renderizado com `page.insert_textbox`)
+          ou "imagem" (assinatura/logotipo, inserido com `page.insert_image`;
+          um arquivo ausente é pulado com aviso em stderr, sem falhar o lote).
     3. Salvar em `saida/certificado_<participante>_<palestra>.pdf`.
     4. (Opcional) concatenar tudo em um PDF único com `unir_em_pdf`.
 
@@ -21,7 +23,9 @@ Decisões de arquitetura
   e não exige nenhum binário externo.
 
 * **Pillow não é usado aqui.** Ele só aparece em `templates.gerar_preview`,
-  para a miniatura da interface. Nada neste módulo depende dele.
+  para a miniatura da interface. Nada neste módulo depende dele — a única
+  exceção é o teste manual deste arquivo, que usa o Pillow para fabricar um
+  PNG de assinatura sintético.
 
 * **Unidades em PONTOS.** `page.rect`, `page.insert_text`/`insert_textbox` e as
   coordenadas de `modelo.campos`/`modelo.blocos` falam a mesma língua:
@@ -87,6 +91,7 @@ from typing import Any, Callable
 
 import pymupdf
 
+from .armazenamento import obter_pasta_dados, obter_pasta_fontes, obter_pasta_saida_padrao
 from .dados import Participante
 from .templates import (
     EXTENSOES_FONTE,
@@ -136,6 +141,11 @@ CARACTERES_SLUG = re.compile(r"[^a-z0-9]+")
 
 # Extensão dos certificados gerados.
 EXTENSAO_SAIDA = ".pdf"
+
+# Nome do caminho de saída padrão. Quando a configuração usa este valor (e só
+# ele), `_resolver_pasta_saida` aponta para a pasta de dados do usuário em vez
+# da raiz do projeto — ver `armazenamento.obter_pasta_saida_padrao`.
+PASTA_SAIDA_PADRAO = "saida"
 
 # Prefixo do nome do arquivo gerado.
 PREFIXO_ARQUIVO = "certificado"
@@ -203,8 +213,10 @@ class ConfiguracaoGeracao:
         nome_palestrante: Nome do palestrante (campo "palestrante", v1).
         data_evento: Data por extenso (campos "data"/"data_evento", v1).
         local_evento: Local/plataforma (campo "local", v1).
-        pasta_saida: Pasta onde os PDFs são gravados. Relativa à raiz do
-            projeto quando não for um caminho absoluto.
+        pasta_saida: Pasta onde os PDFs são gravados. Um caminho absoluto é
+            respeitado como está; o padrão `"saida/"` resolve para a pasta
+            `saida/` da pasta de dados do usuário; qualquer outro caminho
+            relativo é resolvido a partir da raiz do projeto.
         carga_horaria_padrao: Carga horária padrão (campo "carga_horaria", v1).
         sobrescrever: Quando False, um arquivo já existente não é substituído:
             o gerador acrescenta os sufixos "_2", "_3"...
@@ -218,7 +230,7 @@ class ConfiguracaoGeracao:
     nome_palestrante: str = ""
     data_evento: str = ""
     local_evento: str = ""
-    pasta_saida: str = "saida/"
+    pasta_saida: str = f"{PASTA_SAIDA_PADRAO}/"
     carga_horaria_padrao: str = "1h30min"
     sobrescrever: bool = False
     dados_evento: dict[str, str] = field(default_factory=dict)
@@ -291,11 +303,19 @@ def _raiz_do_projeto() -> Path:
 
 def _resolver_pasta_saida(pasta_saida: str | Path) -> Path:
     """
-    Resolve a pasta de saída, aplicando o padrão do projeto.
+    Resolve a pasta de saída, aplicando o padrão da pasta de dados do usuário.
 
-    Caminhos absolutos são respeitados. Caminhos relativos são interpretados a
-    partir da raiz do projeto, e não do diretório atual — assim o gerador se
-    comporta igual independente de onde foi chamado.
+    Três casos, na ordem:
+
+        1. Caminho absoluto: respeitado como está. É o que permite gerar numa
+           pasta escolhida à mão (o smoke test usa isso).
+        2. O padrão `"saida"` (com ou sem barra, com ou sem `saida/`):
+           resolve para `armazenamento.obter_pasta_saida_padrao()`, que é a
+           pasta `saida/` dentro da pasta de dados do usuário. Num `.exe`
+           empacotado não existe pasta de escrita ao lado do executável.
+        3. Qualquer outro caminho relativo: interpretado a partir da raiz do
+           projeto, e não do diretório atual — assim o gerador se comporta
+           igual independente de onde foi chamado.
 
     Args:
         pasta_saida: Pasta configurada, relativa ou absoluta.
@@ -303,9 +323,15 @@ def _resolver_pasta_saida(pasta_saida: str | Path) -> Path:
     Returns:
         Path: Caminho absoluto da pasta de saída.
     """
-    caminho = Path(_limpar_texto(pasta_saida) or "saida")
+    texto = _limpar_texto(pasta_saida)
+    caminho = Path(texto or PASTA_SAIDA_PADRAO)
+
     if caminho.is_absolute():
         return caminho
+
+    if caminho.name.lower() == PASTA_SAIDA_PADRAO and len(caminho.parts) == 1:
+        return obter_pasta_saida_padrao()
+
     return _raiz_do_projeto() / caminho
 
 
@@ -433,7 +459,7 @@ def _caminho_fonte(nome: str, exato: bool) -> Path:
     Resolve o campo "fonte" para um caminho de arquivo de fonte.
 
     Aceita um caminho (absoluto ou relativo) ou um nome lógico como "arial",
-    procurado em `templates/fontes/` e depois nas fontes do sistema.
+    procurado na pasta de fontes do usuário e depois nas fontes do sistema.
 
     Args:
         nome: Valor do campo "fonte".
@@ -460,8 +486,8 @@ def _caminho_fonte(nome: str, exato: bool) -> Path:
     base = candidato.stem.lower()
     percorridos: list[Path] = []
 
-    # 2) Pasta de fontes do projeto.
-    pasta_fontes = obter_pasta_templates() / "fontes"
+    # 2) Pasta de fontes do usuário.
+    pasta_fontes = obter_pasta_fontes()
     percorridos.append(pasta_fontes)
 
     # 3) Fontes do sistema.
@@ -845,6 +871,10 @@ def _preparar_cache_estilo(modelo: Modelo) -> CacheEstilo:
     caminho_modelo = str(modelo.caminho)
 
     for nome_bloco, bloco in modelo.blocos.items():
+        if bloco.get("tipo") == "imagem":
+            # Imagem não tem fonte nem cor a herdar; a detecção aqui só
+            # encontraria o texto que existe por baixo dela no PDF.
+            continue
         if not _precisa_auto_deteccao(bloco):
             continue
 
@@ -895,6 +925,130 @@ def _estilo_herdado(
     return estilo.get("fonte"), estilo.get("cor")
 
 
+def _mascarar_regiao(pagina: pymupdf.Page, mascara: Any) -> None:
+    """
+    Apaga o conteúdo impresso do template na região da máscara.
+
+    São DOIS passos, porque um só não basta:
+
+        1. `draw_rect(fill=branco)` pinta a faixa — é o que se VÊ na saída.
+        2. A redação (`add_redact_annot` + `apply_redactions`) remove de fato
+           o objeto de texto daquela região — é o que faz `page.get_text()`
+           deixar devolver o placeholder antigo. Um retângulo branco sozinho
+           não apaga nada da extração: ele apenas cobre, e o texto do
+           template continua existindo por baixo, pronto para aparecer de
+           novo em qualquer leitura automática do PDF.
+
+    As opções `images=PDF_REDACT_IMAGE_NONE` e
+    `graphics=PDF_REDACT_LINE_ART_NONE` preservam imagens e desenhos que
+    toquem a região (molduras, tarjas, logotipos): o que sai é só o texto.
+
+    Args:
+        pagina: Página de destino.
+        mascara: `[x0, y0, x1, y1]` em pontos.
+    """
+    rect = pymupdf.Rect(*mascara[:4])
+
+    pagina.draw_rect(rect, color=None, fill=(1.0, 1.0, 1.0))
+
+    # fill=None: a redação não pinta nada por cima — o branco acima já
+    # cuidou disso; ela serve só para apagar o texto.
+    pagina.add_redact_annot(rect, fill=None)
+    pagina.apply_redactions(
+        images=pymupdf.PDF_REDACT_IMAGE_NONE,
+        graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+        text=pymupdf.PDF_REDACT_TEXT_REMOVE,
+    )
+
+
+def _retangulo_escrita(
+    linhas_medidas: list[tuple[str, float, float, float]],
+    espacamento: float,
+) -> pymupdf.Rect:
+    """
+    Caixa ocupada por um bloco 'linha' ainda não escrito.
+
+    Args:
+        linhas_medidas: Lista de `(texto, largura, x_real, y_topo)` — a
+            geometria de cada linha, medida antes da escrita.
+        espacamento: Distância vertical entre uma linha e a seguinte.
+
+    Returns:
+        pymupdf.Rect: União das caixas das linhas não vazias. Linhas vazias
+            são ignoradas: elas só empurram a caneta para baixo, não ocupam
+            região na página.
+    """
+    caixas = [
+        pymupdf.Rect(x, y_topo, x + largura, y_topo + espacamento)
+        for texto, largura, x, y_topo in linhas_medidas
+        if texto
+    ]
+    if not caixas:
+        return pymupdf.Rect()
+    uniao = caixas[0]
+    for caixa in caixas[1:]:
+        uniao |= caixa
+    return uniao
+
+
+def _mascarar_texto_colidente(
+    pagina: pymupdf.Page,
+    rect_escrita: pymupdf.Rect,
+    margem: float = 4.0,
+) -> None:
+    """
+    Apaga do template só o texto que colidiria com a escrita do bloco.
+
+    É a correção do bug de sobreposição: um bloco 'linha' posicionado por
+    cima de um placeholder impresso ("[Nome e Cargo do Coordenador]",
+    "Salvador - BA, [Data de emissão]") escrevia o valor novo SEM apagar o
+    antigo — e as duas peças de texto saíam empilhadas na mesma faixa.
+
+    A remoção é dirigida pela colisão, não por um palpite de tamanho:
+
+        1. Recebe a caixa em que o texto novo vai ser impresso.
+        2. Aumenta essa caixa em `margem` pontos de cada lado.
+        3. Procura na página os spans do template que intersectam essa
+           caixa e apaga a região da união deles.
+
+    Um bloco num lugar vazio, portanto, não apaga nada; um bloco por cima
+    de um placeholder apaga exatamente o placeholder inteiro (a união usa a
+    caixa COMPLETA do span, para não deixar fatia do texto antigo).
+
+    Args:
+        pagina: Página de destino.
+        rect_escrita: Caixa da escrita nova, sem margem.
+        margem: Folga adicionada à procura, em pontos.
+    """
+    if rect_escrita.is_empty:
+        return
+
+    busca = pymupdf.Rect(rect_escrita)
+    busca.x0 -= margem
+    busca.y0 -= margem
+    busca.x1 += margem
+    busca.y1 += margem
+
+    colididos: list[pymupdf.Rect] = []
+    for bloco in pagina.get_text("dict")["blocks"]:
+        if bloco.get("type") != 0:
+            continue
+        for linha in bloco.get("lines", []):
+            for span in linha.get("spans", []):
+                retangulo = pymupdf.Rect(span["bbox"])
+                interseccao = retangulo & busca
+                if interseccao.is_valid and interseccao.width > 0 and interseccao.height > 0:
+                    colididos.append(retangulo)
+
+    if not colididos:
+        return
+
+    uniao = colididos[0]
+    for retangulo in colididos[1:]:
+        uniao |= retangulo
+    _mascarar_regiao(pagina, list(uniao))
+
+
 def _renderizar_bloco_linha(
     pagina: pymupdf.Page,
     nome_bloco: str,
@@ -909,9 +1063,26 @@ def _renderizar_bloco_linha(
     Comportamento idêntico ao schema v1: âncora + (x, y) + insert_text.
     Suporta `\\n` no campo `texto` para múltiplas linhas empilhadas na mesma
     âncora; cada linha desce `tamanho * 1.2` pontos em relação à anterior.
+    A quebra é SEMPRE por `insert_text` linha a linha — nunca
+    `insert_textbox`, que requebraria um nome longo em várias linhas sem
+    aviso nenhum.
 
     Quando o bloco não declara `fonte`/`cor`, os valores vêm de `estilo`, o
     estilo detectado no span do PDF original naquela região.
+
+    Máscara: a escrita nunca deixa o texto impresso do template aparecendo
+    por baixo. ANTES de escrever, o bloco apaga
+
+        (a) a região declarada na chave opcional `mascara` (quando existe) e
+        (b) QUALQUER span do template que colidiria com a caixa da escrita.
+
+    O item (b) é o que corrige o bug de sobreposição: um bloco 'linha'
+    posicionado por cima de um placeholder como
+    "[Nome e Cargo do Coordenador do Evento]" ou
+    "Salvador - BA, [Data de emissão]" escrevia o valor novo por cima do
+    antigo, e as duas peças de texto saíam empilhadas na mesma faixa. A
+    remoção é dirigida pela colisão real (ver `_mascarar_texto_colidente`),
+    então um bloco em região vazia não apaga nada.
 
     Args:
         pagina: Página de destino.
@@ -939,15 +1110,33 @@ def _renderizar_bloco_linha(
     espacamento = fontsize * 1.2
 
     fonte_medida = _obter_fonte(fonte)
-    fontname = _resolver_para_escrita(pagina, fonte, aliases)
 
+    # Medição ANTES da máscara e da escrita: a geometria alimenta a remoção
+    # automática do placeholder e não pode depender do que já está na página.
+    linhas_medidas: list[tuple[str, float, float, float]] = []
+    y_medida = y_base
     for linha in texto_raw.split("\n"):
         linha = linha.rstrip()
+        largura = fonte_medida.text_length(linha, fontsize) if linha else 0.0
+        linhas_medidas.append(
+            (linha, largura, _x_para_ancora(ancora, x, largura), y_medida)
+        )
+        y_medida += espacamento
+
+    # 1) Máscara: região declarada no JSON (se houver) somada ao texto do
+    #    template que colidiria com o que prestes a ser escrito.
+    mascara = bloco.get("mascara")
+    if mascara:
+        _mascarar_regiao(pagina, mascara)
+    _mascarar_texto_colidente(
+        pagina, _retangulo_escrita(linhas_medidas, espacamento)
+    )
+
+    fontname = _resolver_para_escrita(pagina, fonte, aliases)
+
+    for linha, _largura, x_real, y_base in linhas_medidas:
         if not linha:
-            y_base += espacamento
             continue
-        largura = fonte_medida.text_length(linha, fontsize)
-        x_real = _x_para_ancora(ancora, x, largura)
         y_real = _calcular_baseline(fonte_medida, y_base, fontsize)
         pagina.insert_text(
             (x_real, y_real),
@@ -956,7 +1145,6 @@ def _renderizar_bloco_linha(
             fontsize=fontsize,
             color=cor,
         )
-        y_base += espacamento
 
 
 def _renderizar_bloco_paragrafo(
@@ -971,9 +1159,16 @@ def _renderizar_bloco_paragrafo(
     Renderiza um bloco do tipo 'paragrafo' (schema v2).
 
     Fluxo:
-        1. Mascara a área do retângulo com um fill branco (apaga texto do template).
+        1. Mascara a área com um fill branco (apaga texto do template).
         2. Substitui os placeholders pelo contexto do participante.
         3. Escreve com `page.insert_textbox`, com wrap automático e alinhamento.
+
+    A máscara da etapa 1 é o retângulo declarado no bloco, exceto quando o
+    JSON traz a chave opcional `mascara`: nesse caso vale a `mascara`, porque
+    a área a apagar nem sempre coincide com a caixa em que o texto deve
+    fluir (o texto cabe num retângulo menor, mas o placeholder impresso ocupa
+    uma faixa maior). Sem `mascara`, o comportamento é o de sempre: pinta o
+    próprio `retangulo`.
 
     A detecção de estilo acontece ANTES da máscara: `detectar_estilo_em()` lê o
     PDF do disco, não a página em memória, mas ler antes mantém a ordem do
@@ -1000,8 +1195,10 @@ def _renderizar_bloco_paragrafo(
     retangulo_raw = bloco.get("retangulo", [0.0, 0.0, 200.0, 100.0])
     rect = pymupdf.Rect(*retangulo_raw[:4])
 
-    # 1) Máscara branca para apagar conteúdo pré-existente do template.
-    pagina.draw_rect(rect, color=None, fill=(1.0, 1.0, 1.0))
+    # 1) Máscara para apagar conteúdo pré-existente do template.
+    #    A `mascara` explícita tem prioridade sobre o retângulo de texto.
+    mascara = bloco.get("mascara")
+    _mascarar_regiao(pagina, mascara if mascara else retangulo_raw)
 
     # 2) Substituição dos placeholders.
     texto = _format_seguro(bloco.get("texto", ""), contexto)
@@ -1045,6 +1242,163 @@ def _renderizar_bloco_paragrafo(
         )
 
     return float(rc)
+
+
+def _resolver_caminho_imagem(caminho_txt: str) -> Path:
+    """
+    Resolve o caminho de um bloco do tipo 'imagem'.
+
+    Um caminho absoluto (o caso de quem apontou para um arquivo qualquer do
+    computador) volta como está. Um caminho relativo é resolvido dentro da
+    pasta de dados do usuário — a mesma que o `.exe` tem permissão de ler —
+    e nunca a partir da pasta do executável, que costuma ser somente leitura.
+
+    Args:
+        caminho_txt: Caminho declarado no bloco.
+
+    Returns:
+        Path: Caminho absoluto (ou potencialmente absoluto, dependendo do
+            sistema de arquivos) do arquivo de imagem.
+    """
+    caminho = Path(caminho_txt)
+    if not caminho.is_absolute():
+        caminho = obter_pasta_dados() / caminho
+    return caminho
+
+
+def _aplicar_opacidade(pixmap: pymupdf.Pixmap, opacidade: float) -> pymupdf.Pixmap:
+    """
+    Devolve uma cópia da imagem com o canal alfa multiplicado pela opacidade.
+
+    O PyMuPDF não tem um parâmetro de transparência em `insert_image`, então a
+    opacidade é materializada no próprio pixmap: o alfa de cada pixel é
+    multiplicado por `opacidade` (1.0 = sem mudança, 0.0 = invisível). Quando
+    a imagem não tem canal alfa (JPEG, BMP), um é criado antes da escala.
+
+    Args:
+        pixmap: Imagem original, sem alteração.
+        opacidade: Fator no intervalo 0.0–1.0.
+
+    Returns:
+        pymupdf.Pixmap: Cópia com o alfa escalado.
+    """
+    copia = pymupdf.Pixmap(pixmap) if pixmap.alpha else pymupdf.Pixmap(pixmap, 1)
+    if opacidade >= 1.0:
+        return copia
+
+    amostras = copia.samples_mv
+    componentes = copia.n  # inclui o alfa, que é o último canal
+    total_pixels = copia.width * copia.height
+    ultimo = componentes - 1
+
+    for indice in range(total_pixels):
+        pos = indice * componentes + ultimo
+        amostras[pos] = int(amostras[pos] * opacidade)
+
+    return copia
+
+
+def _renderizar_bloco_imagem(
+    pagina: pymupdf.Page,
+    nome_bloco: str,
+    bloco: dict[str, Any],
+) -> None:
+    """
+    Renderiza um bloco do tipo 'imagem' (schema v2) — assinatura ou logotipo.
+
+    A imagem é inserida mantendo a proporção original: `largura` é o que o
+    operador controla, a altura vem da relação altura/largura do arquivo. `y`
+    é o TOPO do retângulo da imagem, a mesma convenção do `y` dos blocos de
+    texto, então o rodapé de assinatura é calibrado da mesma forma que uma
+    linha de nome.
+
+    Uma imagem ausente ou ilegível NUNCA derruba o lote: o problema é
+    anunciado em stderr e o bloco é pulado, deixando o certificado sem a
+    assinatura em vez de gerar N falhas idênticas para N participantes.
+
+    `alpha=True` é repassado a TODAS as chamadas de `insert_image`: sem ele
+    o PyMuPDF pode inserir a imagem sem o canal alfa, e um PNG de assinatura
+    desenhada sobre fundo branco cobriria o layout do certificado. Imagem sem
+    transparência nenhuma (JPEG, PNG sem alfa) não sofre com o parâmetro —
+    ele é simplesmente ignorado.
+
+    Args:
+        pagina: Página de destino.
+        nome_bloco: Identificador do bloco (usado nas mensagens de aviso).
+        bloco: Dicionário do bloco normalizado (tipo 'imagem').
+    """
+    caminho_txt = _limpar_texto(bloco.get("caminho"))
+    if not caminho_txt:
+        print(
+            f"[gerador] bloco '{nome_bloco}': nenhum caminho de imagem informado; "
+            "bloco pulado.",
+            file=sys.stderr,
+        )
+        return
+
+    caminho = _resolver_caminho_imagem(caminho_txt)
+    if not caminho.is_file():
+        print(
+            f"[gerador] bloco '{nome_bloco}': imagem não encontrada em "
+            f"'{caminho}'; bloco pulado.",
+            file=sys.stderr,
+        )
+        return
+
+    try:
+        pixmap_original = pymupdf.Pixmap(str(caminho))
+    except Exception as erro:  # noqa: BLE001 - arquivo corrompido não derruba o lote
+        print(
+            f"[gerador] bloco '{nome_bloco}': não foi possível ler "
+            f"'{caminho.name}' ({erro}); bloco pulado.",
+            file=sys.stderr,
+        )
+        return
+
+    if pixmap_original.width <= 0 or pixmap_original.height <= 0:
+        print(
+            f"[gerador] bloco '{nome_bloco}': imagem sem dimensões "
+            f"'{caminho.name}'; bloco pulado.",
+            file=sys.stderr,
+        )
+        return
+
+    largura = max(1.0, float(bloco.get("largura", 150.0)))
+    altura = largura * (pixmap_original.height / pixmap_original.width)
+    x_real = _x_para_ancora(
+        bloco.get("ancora", "center"),
+        float(bloco.get("x", 0.0)),
+        largura,
+    )
+    y_topo = float(bloco.get("y", 0.0))
+    retangulo = pymupdf.Rect(x_real, y_topo, x_real + largura, y_topo + altura)
+
+    try:
+        opacidade = float(bloco.get("opacidade", 1.0))
+    except (TypeError, ValueError):
+        opacidade = 1.0
+    opacidade = min(1.0, max(0.0, opacidade))
+
+    try:
+        if opacidade < 1.0:
+            pixmap = _aplicar_opacidade(pixmap_original, opacidade)
+        else:
+            pixmap = pixmap_original
+        pagina.insert_image(retangulo, pixmap=pixmap, alpha=True)
+    except Exception as erro:  # noqa: BLE001 - último recurso: insere sem alfa
+        print(
+            f"[gerador] bloco '{nome_bloco}': falha ao inserir "
+            f"'{caminho.name}' com opacidade {opacidade:g} ({erro}); "
+            "tentando sem transparência.",
+            file=sys.stderr,
+        )
+        try:
+            pagina.insert_image(retangulo, filename=str(caminho), alpha=True)
+        except Exception:  # noqa: BLE001 - imagem realmente incompatível
+            print(
+                f"[gerador] bloco '{nome_bloco}': imagem não inserida; bloco pulado.",
+                file=sys.stderr,
+            )
 
 
 def _cor_do_campo(campo: dict[str, Any], cor_substituida: str | None = None) -> tuple[float, float, float]:
@@ -1278,12 +1632,15 @@ def obter_pasta_saida(config: ConfiguracaoGeracao | None = None) -> Path:
     Retorna (e cria, se necessário) o caminho da pasta de saída.
 
     Args:
-        config: Configuração a consultar. Se None, usa `saida/`.
+        config: Configuração a consultar. Se None, usa a pasta de saída
+            padrão (a `saida/` da pasta de dados do usuário).
 
     Returns:
         Path: Caminho absoluto da pasta de saída.
     """
-    pasta = _resolver_pasta_saida(config.pasta_saida if config else "saida")
+    pasta = _resolver_pasta_saida(
+        config.pasta_saida if config else f"{PASTA_SAIDA_PADRAO}/"
+    )
     pasta.mkdir(parents=True, exist_ok=True)
     return pasta
 
@@ -1305,8 +1662,8 @@ def gerar_certificado(
         - `modelo.versao == 1` → caminho legado: `_escrever_campos()` (campos
           posicionais v1). Preserva todo o comportamento anterior.
         - `modelo.versao == 2` → itera `modelo.blocos` e chama
-          `_renderizar_bloco_paragrafo()` ou `_renderizar_bloco_linha()`
-          conforme o tipo de cada bloco.
+          `_renderizar_bloco_paragrafo()`, `_renderizar_bloco_linha()` ou
+          `_renderizar_bloco_imagem()` conforme o tipo de cada bloco.
 
     Blocos v2 sem `fonte` e/ou `cor` herdam esses valores do span do PDF
     original na mesma região. A detecção é feita por `detectar_estilo_em()` e
@@ -1344,17 +1701,28 @@ def gerar_certificado(
         pagina = documento.load_page(0)
 
         if modelo.versao == 2:
-            # Schema v2: renderiza blocos (paragrafo | linha).
+            # Schema v2: renderiza blocos (paragrafo | linha | imagem).
+            # Imagens desenhadas POR ÚLTIMO para que nenhuma máscara
+            # branca de parágrafo apague a assinatura.
+            blocos = modelo.blocos
             aliases: dict[str, str] = {}
             contexto = _montar_contexto(participante, config)
             estilos = _preparar_cache_estilo(modelo) if cache_estilo is None else cache_estilo
-            for nome_bloco, bloco in modelo.blocos.items():
+
+            for nome_bloco, bloco in blocos.items():
+                if bloco.get("tipo") == "imagem":
+                    continue
                 estilo = estilos.get((str(caminho), nome_bloco))
                 tipo = bloco.get("tipo", "linha")
                 if tipo == "paragrafo":
                     _renderizar_bloco_paragrafo(pagina, nome_bloco, bloco, contexto, aliases, estilo)
                 else:
                     _renderizar_bloco_linha(pagina, nome_bloco, bloco, contexto, aliases, estilo)
+
+            for nome_bloco, bloco in blocos.items():
+                if bloco.get("tipo") != "imagem":
+                    continue
+                _renderizar_bloco_imagem(pagina, nome_bloco, bloco)
         else:
             # Schema v1: caminho legado — campos posicionais.
             _escrever_campos(pagina, modelo, participante, config)
@@ -1594,6 +1962,11 @@ def _main_de_teste() -> None:
     modelo_pdf = pasta_templates / "_teste_ger.pdf"
     modelo_v2_pdf = pasta_templates / "_teste_ger_v2.pdf"
     modelo_auto_pdf = pasta_templates / "_teste_ger_auto.pdf"
+    modelo_img_pdf = pasta_templates / "_teste_ger_img.pdf"
+
+    # PNG de assinatura sintético, criado DENTRO da pasta de dados para
+    # exercitar o caminho relativo do bloco "imagem".
+    assinatura_png = obter_pasta_dados() / "assinaturas" / "_teste_assinatura.png"
 
     config_v1 = ConfiguracaoGeracao(
         titulo_evento="CERTIFICADO",
@@ -1952,6 +2325,82 @@ def _main_de_teste() -> None:
             f"esperava 1 detecção por bloco, veio {len(entradas_auto)}"
         )
 
+        # ── Bloco do tipo 'imagem' (assinatura) ───────────────────────────
+        print("-" * 70)
+        print("12) Bloco 'imagem': assinatura em PNG, opacidade e arquivo ausente")
+
+        from PIL import Image as _Image, ImageDraw as _ImageDraw
+
+        assinatura_png.parent.mkdir(parents=True, exist_ok=True)
+        imagem_assinatura = _Image.new("RGBA", (400, 120), (0, 0, 0, 0))
+        _ImageDraw.Draw(imagem_assinatura).line(
+            [(30, 80), (120, 40), (200, 95), (330, 35)],
+            fill=(20, 40, 120, 255),
+            width=6,
+        )
+        imagem_assinatura.save(assinatura_png)
+        print(f"   PNG sintético: {assinatura_png.name} (400x120 px)")
+
+        _criar_pdf_de_teste(modelo_img_pdf)
+        caminho_relativo = str(assinatura_png.relative_to(obter_pasta_dados()))
+        modelo_img_pdf.with_suffix(".json").write_text(
+            json.dumps(
+                {
+                    "versao": 2,
+                    "blocos": {
+                        "nome": {
+                            "tipo": "linha",
+                            "x": 421.0,
+                            "y": 200.0,
+                            "ancora": "center",
+                            "texto": "{nome}",
+                            "fonte": "helv",
+                            "tamanho": 24.0,
+                            "cor": "#000000",
+                        },
+                        "assinatura": {
+                            "tipo": "imagem",
+                            "caminho": caminho_relativo,
+                            "x": 421.0,
+                            "y": 300.0,
+                            "largura": 180.0,
+                            "ancora": "center",
+                            "opacidade": 0.6,
+                        },
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        modelo_img = carregar_modelo("_teste_ger_img")
+        bloco_img = modelo_img.blocos["assinatura"]
+        print(f"   bloco normalizado: {bloco_img}")
+        assert bloco_img["tipo"] == "imagem"
+        assert abs(bloco_img["opacidade"] - 0.6) < 1e-9, "opacidade não normalizada"
+        assert bloco_img["caminho"] == caminho_relativo, "o caminho precisa ser preservado"
+        assert "fonte" not in bloco_img, "bloco de imagem não tem fonte"
+
+        criado_img = Path(gerar_certificado(participantes_v2[0], modelo_img, config_v1))
+        criados.append(criado_img)
+        with pymupdf.open(str(criado_img)) as doc:
+            imagens_geradas = doc.load_page(0).get_images()
+        print(f"   caminho relativo resolvido -> {len(imagens_geradas)} imagem(ns)")
+        assert len(imagens_geradas) == 1, (
+            f"esperava 1 imagem na página, veio {len(imagens_geradas)}"
+        )
+
+        # Caminho inexistente: o bloco é pulado com aviso em stderr — o
+        # certificado sai sem a assinatura, sem levantar exceção.
+        bloco_img["caminho"] = "assinaturas/_nao_existe.png"
+        criado_sem_img = Path(gerar_certificado(participantes_v2[1], modelo_img, config_v1))
+        criados.append(criado_sem_img)
+        with pymupdf.open(str(criado_sem_img)) as doc:
+            imagens_ausentes = doc.load_page(0).get_images()
+        print(f"   arquivo ausente -> {len(imagens_ausentes)} imagem(ns), sem exceção")
+        assert not imagens_ausentes, "a imagem ausente não deveria entrar no PDF"
+
         print("=" * 70)
         print("OK: todos os testes passaram.")
     finally:
@@ -1963,6 +2412,13 @@ def _main_de_teste() -> None:
         modelo_v2_pdf.unlink(missing_ok=True)
         modelo_auto_pdf.unlink(missing_ok=True)
         modelo_auto_pdf.with_suffix(".json").unlink(missing_ok=True)
+        modelo_img_pdf.unlink(missing_ok=True)
+        modelo_img_pdf.with_suffix(".json").unlink(missing_ok=True)
+        assinatura_png.unlink(missing_ok=True)
+        try:
+            assinatura_png.parent.rmdir()
+        except OSError:
+            pass  # pasta não vazia (assinaturas reais do usuário) fica como está
         limpar_cache_estilo()
         print("Limpeza: PDFs de teste e modelos sintéticos removidos.")
 

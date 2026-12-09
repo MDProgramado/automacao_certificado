@@ -27,6 +27,3 @@ pandas>=2.2
 # CSV e Excel). O pandas não traz um leitor de Excel na instalação padrão:
 # sem esta dependência, abrir um .xlsx falha com ImportError.
 openpyxl>=3.1
-
-# Tema moderno para o Tkinter (Sun Valley theme) melhorando a UI/UX da ferramenta.
-sv_ttk>=2.6

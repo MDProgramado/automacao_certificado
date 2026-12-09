@@ -56,6 +56,16 @@ Persistência dos dados do evento
     (dado pessoal básico). Ele fica local e nunca é enviado a lugar algum,
     mas o operador deve estar ciente de que o cache existe.
 
+Primeira execução
+-----------------
+    Sem modelo de certificado não há o que gerar, então o `main.py` garante
+    um `modelo_exemplo.pdf` embutido quando a pasta de modelos está vazia
+    (ver `src.exemplo`), e a janela de boas-vindas com os três passos abre
+    uma única vez — lembrada pelo marcador `bem_vindo_mostrado.json` na
+    pasta de dados. Nenhuma das duas janelas é modal: nada de `grab_set`,
+    o operador nunca é impedido de chegar na janela principal. A ajuda
+    completa abre pelo botão "Ajuda" do cabeçalho.
+
 Eventos da fila
 ---------------
     ("csv_pruto", caminho, dataframe)     -- planilha carregada e tratada
@@ -94,10 +104,10 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
-from tkinter import colorchooser, filedialog, messagebox, ttk
+from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 from typing import Any
 
-from . import dados, gerador, templates
+from . import armazenamento, dados, exemplo, gerador, templates
 from .dados import COLUNAS_PALESTRA_CANDIDATAS, PALESTRA_UNICA, Participante
 from .templates import Modelo
 
@@ -105,9 +115,60 @@ from .templates import Modelo
 # Constantes
 # ---------------------------------------------------------------------------
 
-# Dimensões da janela principal.
-LARGURA_PADRAO = 1000
-ALTURA_PADRAO = 780
+# Dimensões da janela principal. A base tem folga para o Bloco C de duas
+# colunas e a lista de blocos da aba de edição sem rolagem horizontal.
+LARGURA_PADRAO = 1100
+ALTURA_PADRAO = 850
+
+# Tamanho mínimo: abaixo dele os rótulos do Bloco C se partem e o Canvas de
+# prévia fica pequeno demais para julgar a calibração.
+LARGURA_MINIMA = 950
+ALTURA_MINIMA = 700
+
+# Fonte base da interface. Um único ponto de entrada: o style "." aplica a
+# fonte a todos os widgets ttk que não declaram a sua própria.
+FONTE_BASE = ("Segoe UI", 11)
+FONTE_TITULO = ("Segoe UI", 16, "bold")
+FONTE_SUBTITULO = ("Segoe UI", 11)
+FONTE_LOG = ("Consolas", 10)
+
+# Título e subtítulo exibidos acima do Notebook.
+TITULO_APLICACAO = "Gerador de Certificados"
+SUBTITULO_APLICACAO = "Projeto Educação Química em Debate"
+
+# Arquivo-marcador da janela de boas-vindas. Enquanto ele não existir, a
+# janela abre em toda execução; o checkbutton "Mostrar esta janela na
+# próxima vez" desmarcado (padrão) grava o marcador no fechamento e a
+# janela não volta mais. Fica na pasta de dados, ao lado de recentes.json.
+ARQUIVO_BEM_VINDO = "bem_vindo_mostrado.json"
+
+# Ícones de status de cada bloco, exibidos no título do quadro do bloco.
+#     ○ vazio      — sem conteúdo (texto em branco ou imagem sem arquivo)
+#     ● alterado   — tem conteúdo, mas ainda não foi salvo no JSON
+#     ✓ salvo      — idêntico ao que está gravado no JSON do modelo
+#     ! problema    — imagem apontando para arquivo inexistente
+ICONE_VAZIO = "○"
+ICONE_ALTERADO = "●"
+ICONE_SALVO = "✓"
+ICONE_PROBLEMA = "!"
+
+# Ícone e nível de cada linha do registro. O nível define a cor, aplicada
+# como tag do Text — o widget é somente leitura, então a tag é gravada junto
+# com a linha e nunca precisa ser reescrita.
+NIVEIS_LOG: dict[str, str] = {
+    "info": "ℹ",
+    "sucesso": "✓",
+    "aviso": "⚠",
+    "erro": "✗",
+}
+
+# Cores das tags de registro, escolhidas para o tema claro do `clam`.
+CORES_LOG: dict[str, str] = {
+    "info": "#333333",
+    "sucesso": "#1a7f37",
+    "aviso": "#b45309",
+    "erro": "#b91c1c",
+}
 
 # Intervalo entre as batidas do laço que consome a fila de eventos (ms).
 INTERVALO_LOOP_EVENTOS = 100
@@ -120,7 +181,25 @@ TIPOS_PLANILHA = (
 )
 
 # Só PDF: os modelos são documentos de página única, e não têm diálogo próprio
-# — vêm da pasta `templates/`, listados por `templates.listar_modelos()`.
+# — vêm da pasta de modelos do usuário, listados por
+# `templates.listar_modelos()` e acrescentados com "Importar modelo...".
+
+# Filtro do diálogo de importação de modelo.
+TIPOS_MODELO = (
+    ("Modelo de certificado em PDF", "*.pdf"),
+    ("Todos os arquivos", "*.*"),
+)
+
+# Filtro do diálogo de escolha da assinatura (o que o Tkinter já sabe abrir).
+TIPOS_ASSINATURA = (
+    ("Imagem de assinatura", "*.png *.jpg *.jpeg *.gif *.bmp *.tif *.tiff"),
+    ("Todos os arquivos", "*.*"),
+)
+
+# Tipo usado em `armazenamento.registrar_caminho_recente`.
+TIPO_RECENTE_CSV = "csv"
+TIPO_RECENTE_MODELO = "modelo"
+TIPO_RECENTE_ASSINATURA = "assinatura"
 
 # Extensões de planilha aceitas na entrada.
 EXTENSOES_PLANILHA = (".csv", ".xlsx")
@@ -141,7 +220,8 @@ CASCATA_PREVIEW = 20
 # Quantos participantes a prévia aleatória sorteia.
 QUANTIDADE_PREVIEW_ALEATORIO = 5
 
-# Pasta, dentro de saida/, usada para os PDFs temporários de pré-visualização.
+# Pasta, dentro da pasta de saída, usada para os PDFs temporários de
+# pré-visualização.
 PASTA_PREVIEW = "_pre-visualizacao"
 
 # Faixa dos controles numéricos da aba de edição.
@@ -158,6 +238,100 @@ ANCORAS = ("center", "left", "right")
 # Alinhamentos aceitos para blocos do tipo "paragrafo" (schema v2).
 ALINHAMENTOS_V2 = ("justify", "left", "center", "right")
 
+# Nome de bloco aceito na aba de edição: minúscula, começando por letra, com
+# dígitos e underscore. O JSON v2 usa o nome do bloco como chave, então um nome
+# com espaço ou acento atrapalharia tanto a digitação quanto a leitura do
+# arquivo por qualquer script.
+REGEX_NOME_BLOCO = re.compile(r"^[a-z][a-z0-9_]*$")
+
+# Altura, em linhas, do campo de texto de cada tipo de bloco. Um parágrafo
+# ocupa várias linhas mesmo com o texto quebrado; uma linha costuma caber em
+# uma ou duas (o campo aceita `\n`, usado pelo rodapé de assinatura).
+ALTURA_TEXTO_PARAGRAFO = 4
+ALTURA_TEXTO_LINHA = 2
+
+# Geometria PADRÃO da máscara de um bloco "linha", em pontos, derivada do
+# ponto de ancoragem (x, y): uma faixa horizontal generosa o suficiente para
+# cobrir um placeholder impresso como "[Nome e Cargo do Coordenador]", sem
+# invadir a arte vizinha. O operador ajusta pelos Spinboxes depois.
+MASCARA_LARGURA_PADRAO = 150.0  # cada lado de x
+MASCARA_TOPO_PADRAO = 4.0       # acima de y (y é a baseline da linha)
+MASCARA_BASE_PADRAO = 40.0      # abaixo de y, cobrindo a altura da letra
+
+# Texto de ajuda exibido no topo da área de controles da aba "Editar
+# Template". Ele existe porque texto duplicado é o sintoma mais comum de um
+# modelo com placeholder impresso — e a solução (a máscara) não é óbvia.
+# O gerador já remove sozinho o placeholder que colidir com a escrita do
+# bloco; a máscara manual é o complemento para apagar uma área maior.
+TEXTO_AJUDA_MASCARA = (
+    "Texto duplicado (o original do template aparecendo junto com o novo)? "
+    "O gerador já apaga sozinho o texto antigo que colidir com o novo. Para "
+    "apagar uma área maior, marque 'Apagar texto original' e ajuste o "
+    "retângulo da máscara."
+)
+
+# Nomes dos blocos do rodapé criados pelo preset de assinatura.
+NOME_BLOCO_LOCAL_DATA = "local_data"
+NOME_BLOCO_COORDENADOR = "coordenador"
+
+# Nome do bloco de imagem da assinatura do coordenador. É o nome que liga o
+# campo "Assinatura (imagem)" do Bloco C ao bloco do modelo: o caminho
+# escolhido ali é aplicado somente nos blocos com este nome.
+NOME_BLOCO_ASSINATURA = "assinatura"
+
+# Fração da altura da página onde o preset de rodapé posiciona cada linha.
+# Os valores são proporcionais para servir a qualquer tamanho de página, e
+# servem de ponto de partida — o operador ajusta fino depois na interface.
+# A do local_data é a posição da linha "cidade, data" impressa no EQD
+# (topo ~590.4 pt numa página de 842.25 pt de altura).
+FRACAO_Y_LOCAL_DATA = 0.701
+FRACAO_Y_COORDENADOR = 0.82
+
+# Zona do rodapé em que a TINTA da assinatura (bbox do canal alfa) deve
+# caber: entre o pé do texto da data e a linha impressa. As três frações são
+# proporcionais à altura da página e foram calibradas no EQD
+# (1190.25 x 842.25 pt): teto 0.735 ≈ 619 pt (logo abaixo do texto da data,
+# que termina em ~615), pé 0.791 ≈ 666 pt (logo acima da linha impressa em
+# ~668) e altura máxima 0.055 ≈ 46 pt (o vão tem ~47 pt de altura).
+FRACAO_Y_TETO_ASSINATURA = 0.735
+FRACAO_Y_PE_ASSINATURA = 0.788
+FRACAO_ALTURA_MAX_ASSINATURA = 0.055
+
+# Margem entre a base do texto da data e o topo da tinta da assinatura, em
+# pontos. O teto da zona é a base descendente da data mais esta margem.
+MARGEM_ABAIXO_DA_DATA = 3.0
+
+# Largura máxima da TINTA da assinatura, em pontos. Uma tinta muito larga
+# pede uma imagem alta demais para o vão do rodapé; o limite evita reescalar
+# para uma largura absurda quando a imagem é proporcionalmente alta.
+LARGURA_MAX_TINTA_ASSINATURA = 260.0
+
+# Fração da altura da página usada como TOPO DE PARTIDA do bloco de
+# assinatura quando o posicionamento automático ainda não pode rodar (sem
+# arquivo escolhido, ou imagem ilegível). Com o arquivo conhecido, largura e
+# y são calculados pela zona do rodapé — ver
+# `_posicionar_assinatura_acima_da_data`.
+FRACAO_Y_ASSINATURA = 0.68
+
+# Largura inicial, em pontos, do bloco de assinatura criado pelo preset e
+# pelo botão "Adicionar assinatura". A altura sai da proporção do arquivo.
+LARGURA_ASSINATURA_PADRAO = 150.0
+
+# Tamanho de fonte do rodapé de assinatura, em pontos.
+#
+# O gerador herda do PDF original a FONTE e a COR de um bloco que não as
+# declara (ver `gerador._estilo_herdado`), mas o TAMANHO nunca é herdado: um
+# bloco sem `tamanho` renderiza com o padrão de 14 pt, que em certificado fica
+# pequeno demais. Por isso o preset declara o tamanho explicitamente. O valor
+# acompanha a escala de um A3 paisagem deitado — o EQD é 1190 x 842 pt, com o
+# rodapé em ~19,4 pt.
+TAMANHO_RODAPE_PADRAO = 19.0
+
+# Fonte do rodapé. O EQD usa a Nourd, que não é distribuída com o projeto e
+# portanto não pode ser carregada; `tiro` é o substituto serifado mais próximo
+# do que o gerador já usa nos certificados.
+FONTE_RODAPE_PADRAO = "tiro"
+
 # Título padrão do certificado, usado quando o modelo tem o campo "titulo".
 TITULO_PADRAO = "CERTIFICADO"
 
@@ -173,9 +347,6 @@ NOMES_DE_EXEMPLO: dict[str, str] = {
     "titulo": TITULO_PADRAO,
     "palestrante": "Palestrante do Evento",
 }
-
-# Arquivo de persistência dos dados do evento (Bloco C).
-ARQUIVO_CONFIG_EVENTO = Path("config_evento.json")
 
 # Formato obrigatório da data do evento.
 REGEX_DATA = re.compile(r"^\d{2}/\d{2}/\d{4}$")
@@ -228,6 +399,71 @@ def _carregar_imagetk() -> Any:
     return ImageTk
 
 
+def _y_topo_do_canvas(caminho: Path, largura: float, y_base_tinta: float) -> float | None:
+    """
+    Y do topo do canvas para a tinta da imagem terminar em `y_base_tinta`.
+
+    A "tinta" é a caixa dos pixels não transparentes (bbox do canal alfa),
+    não a borda do canvas: assinaturas escaneadas costumam ter margens
+    transparentes grandes, e ancorar pela borda criaria um vão falso entre
+    a assinatura e a linha de data. Imagem sem transparência nenhuma usa a
+    borda inteira. O caminho relativo é resolvido dentro da pasta de dados
+    do usuário — a mesma regra de `gerador._resolver_caminho_imagem`.
+
+    Args:
+        caminho: Arquivo da imagem (absoluto, ou relativo à pasta de dados).
+        largura: Largura do bloco em pontos (a altura sai da proporção).
+        y_base_tinta: Y onde a base da tinta deve terminar.
+
+    Returns:
+        float | None: Y do topo do canvas, ou None quando o arquivo não
+        existe, não pode ser aberto, não tem dimensões ou está inteiramente
+        transparente — nesses casos quem chama mantém o y atual.
+    """
+    from PIL import Image  # noqa: PLC0415 - import tardio é intencional
+
+    arquivo = caminho if caminho.is_absolute() else armazenamento.obter_pasta_dados() / caminho
+    try:
+        with Image.open(arquivo) as imagem:
+            largura_px, altura_px = imagem.size
+            if largura_px <= 0 or altura_px <= 0:
+                return None
+            altura_canvas = largura * (altura_px / largura_px)
+            caixa_tinta = imagem.convert("RGBA").getchannel("A").getbbox()
+    except Exception:  # noqa: BLE001 - imagem ilegível não pode derrubar a interface
+        return None
+
+    if caixa_tinta is None:
+        return None
+
+    # A base da tinta, medida a partir do topo do canvas, em fração da altura.
+    fracao_base = caixa_tinta[3] / altura_px
+    return y_base_tinta - fracao_base * altura_canvas
+
+
+def _carimbo_de_arquivo(caminho: Path) -> tuple[int, int] | None:
+    """
+    Carimbo de conteúdo de um arquivo: tamanho e instante da última mudança.
+
+    A assinatura é SEMPRE copiada para o mesmo nome canônico
+    (`assinatura_coordenador.<ext>`), então o caminho sozinho não distingue
+    "escolher o mesmo arquivo de novo" de "escolher uma assinatura nova que
+    sobrescreveu o arquivo" — e só o segundo caso exige reposicionar o bloco.
+
+    Args:
+        caminho: Arquivo a medir (pode não existir).
+
+    Returns:
+        tuple[int, int] | None: `(tamanho, mtime_ns)`, ou None quando o
+        arquivo não existe ou não pode ser lido.
+    """
+    try:
+        info = caminho.stat()
+    except OSError:
+        return None
+    return (info.st_size, info.st_mtime_ns)
+
+
 def _truncar(texto: str, limite: int = 70) -> str:
     """
     Encurta um texto longo preservando o começo e o fim.
@@ -249,6 +485,33 @@ def _truncar(texto: str, limite: int = 70) -> str:
     folga = limite - 3
     corte = folga // 2
     return f"{limpo[:corte]}...{limpo[len(limpo) - (folga - corte):]}"
+
+
+def _pasta_do_ultimo_arquivo(tipo: str) -> str | None:
+    """
+    Devolve a pasta do último arquivo escolhido para um tipo, como `initialdir`.
+
+    É o que faz o diálogo de arquivos abrir onde o operador trabalhou da
+    última vez, em vez de na raiz do computador. Devolve None quando não há
+    registro ou quando a pasta registrada não existe mais — nesses casos o
+    Tkinter escolhe um padrão razoável.
+
+    Args:
+        tipo: Identificador do uso ("csv", "modelo", "assinatura").
+
+    Returns:
+        str | None: Caminho da pasta, ou None para não informar nada.
+    """
+    try:
+        caminho = armazenamento.obter_caminho_recente(tipo)
+    except OSError:
+        return None
+
+    if caminho is None:
+        return None
+
+    pasta = caminho if caminho.is_dir() else caminho.parent
+    return str(pasta) if pasta.is_dir() else None
 
 
 def _mensagem_de_erro(erro: BaseException, contexto: str) -> str:
@@ -335,7 +598,7 @@ def _corrigir_csv_com_ponto_e_virgula(caminho: Path, dataframe: Any) -> Any:
 
 def _criar_pasta_preview() -> Path:
     """
-    Cria uma pasta exclusiva para uma pré-visualização, dentro de `saida/`.
+    Cria uma pasta exclusiva para uma pré-visualização, dentro da pasta de saída.
 
     Cada prévia usa a sua própria pasta porque duas podem andar juntas — trocar
     de modelo e redimensionar a janela disparam novas prévias antes de a
@@ -484,6 +747,132 @@ def _ler_numero(widget: ttk.Spinbox, rotulo: str) -> float:
         ) from None
 
 
+def _serializar_bloco(bloco: dict[str, Any]) -> str:
+    """
+    Serializa um bloco para comparar estados.
+
+    É a base do indicador ✓/●: dois blocos são "iguais" quando as suas
+    representações JSON idênticas. `sort_keys` é o que garante que a ordem
+    de construção do dicionário não vire uma diferença falsa.
+
+    Args:
+        bloco: Dicionário do bloco.
+
+    Returns:
+        str: Representação JSON compacta, com chaves ordenadas.
+    """
+    return json.dumps(bloco, ensure_ascii=False, sort_keys=True)
+
+
+class _Tooltip:
+    """
+    Balão de ajuda mostrado ao passar o mouse sobre um widget.
+
+    Feito com `<Enter>`/`<Leave>` e uma `Toplevel` sem decoração, de propósito:
+    o projeto não depende de biblioteca nenhuma para isso, e `overrideredirect`
+    mantém o balão sem barra de título, sem botão de fechar e sem entrar na
+    barra de tarefas.
+
+    O balão é destruído ao sair do widget e ao clicar em qualquer lugar, para
+    não ficar pendurado sobre a interface quando o mouse sai rápido demais.
+
+    Args:
+        widget: Widget que recebe o balão.
+        texto: Texto de ajuda, exibido em uma ou mais linhas.
+        atraso_ms: Quanto tempo o mouse precisa ficar em cima (anti-ressalva:
+            sem atraso, o balão aparece toda vez que o mouse atravessa o botão).
+    """
+
+    def __init__(self, widget: tk.Misc, texto: str, atraso_ms: int = 400) -> None:
+        self._widget = widget
+        self._texto = texto
+        self._atraso_ms = atraso_ms
+        self._janela: tk.Toplevel | None = None
+        self._agendado: str | None = None
+
+        widget.bind("<Enter>", self._ao_entrar, add="+")
+        widget.bind("<Leave>", self._ao_sair, add="+")
+        widget.bind("<ButtonPress>", self._fechar, add="+")
+
+    def _ao_entrar(self, _evento: Any = None) -> None:
+        """Agenda a abertura do balão depois do atraso anti-ressalva."""
+        try:
+            self._agendado = self._widget.after(self._atraso_ms, self._abrir)
+        except tk.TclError:
+            self._agendado = None
+
+    def _ao_sair(self, _evento: Any = None) -> None:
+        """Cancela a abertura pendente e fecha o balão, se houver."""
+        if self._agendado is not None:
+            try:
+                self._widget.after_cancel(self._agendado)
+            except tk.TclError:
+                pass
+            self._agendado = None
+        self._fechar()
+
+    def _abrir(self) -> None:
+        """Cria e posiciona a Toplevel com o texto de ajuda."""
+        self._agendado = None
+        if self._janela is not None or not str(self._widget.winfo_exists()):
+            return
+
+        janela = tk.Toplevel(self._widget)
+        janela.wm_overrideredirect(True)
+
+        rotulo = tk.Label(
+            janela,
+            text=self._texto,
+            justify="left",
+            background="#ffffe1",
+            foreground="#222222",
+            relief="solid",
+            borderwidth=1,
+            font=FONTE_BASE,
+            padx=8,
+            pady=4,
+        )
+        rotulo.pack()
+
+        # Logo abaixo e à esquerda do widget: é a posição que menos cobre os
+        # campos vizinhos num formulário denso como o Bloco C.
+        janela.update_idletasks()
+        x = self._widget.winfo_rootx()
+        y = self._widget.winfo_rooty() + self._widget.winfo_height() + 2
+        largura = janela.winfo_reqwidth()
+        altura = janela.winfo_reqheight()
+
+        # Sai pela direita da tela quando o widget está no fim da linha.
+        if x + largura > self._widget.winfo_screenwidth():
+            x = max(0, self._widget.winfo_screenwidth() - largura - 4)
+        if y + altura > self._widget.winfo_screenheight():
+            y = max(0, self._widget.winfo_rooty() - altura - 2)
+
+        janela.geometry(f"+{x}+{y}")
+        self._janela = janela
+
+    def _fechar(self, _evento: Any = None) -> None:
+        """Destrói a Toplevel, se ela estiver aberta."""
+        janela, self._janela = self._janela, None
+        if janela is not None:
+            try:
+                janela.destroy()
+            except tk.TclError:
+                pass
+
+
+def _criar_tooltip(widget: tk.Misc, texto: str, atraso_ms: int = 400) -> None:
+    """
+    Atrela um balão de ajuda a um widget.
+
+    Args:
+        widget: Widget que recebe o balão.
+        texto: Texto de ajuda.
+        atraso_ms: Atraso antes de exibir, em milissegundos.
+    """
+    _Tooltip(widget, texto, atraso_ms)
+
+
 # ---------------------------------------------------------------------------
 # Aplicação
 # ---------------------------------------------------------------------------
@@ -510,9 +899,9 @@ class Aplicacao(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
 
-        self.title("Gerador de Certificados")
+        self.title(TITULO_APLICACAO)
         self.geometry(f"{LARGURA_PADRAO}x{ALTURA_PADRAO}")
-        self.minsize(820, 600)
+        self.minsize(LARGURA_MINIMA, ALTURA_MINIMA)
 
         # `clam` é o tema mais previsível entre Windows, macOS e Linux: os
         # demais herdam do sistema e o resultado muda de máquina para máquina.
@@ -560,7 +949,7 @@ class Aplicacao(tk.Tk):
 
         # Pastas temporárias de prévia ainda em uso por alguma janela aberta.
         # Sem este registro, fechar a janela principal deixaria os PDFs para
-        # trás em `saida/_pre-visualizacao/`.
+        # trás na pasta de pré-visualização da pasta de saída.
         self._pastas_de_preview: set[Path] = set()
 
         # Quantas janelas de prévia já foram abertas nesta sessão, para a
@@ -574,6 +963,28 @@ class Aplicacao(tk.Tk):
         # Controles de edição de cada campo, indexados pelo nome do campo.
         self._controles_campos: dict[str, dict[str, Any]] = {}
 
+        # Quadro (LabelFrame) de cada bloco da aba de edição, para o ícone de
+        # status ser atualizado no título do bloco sem manter uma lista paralela
+        # de rótulos soltos.
+        self._quadros_blocos: dict[str, ttk.LabelFrame] = {}
+
+        # Rótulo de status (○ ● ✓ !) de cada bloco, um por quadro do bloco.
+        self._indicadores: dict[str, ttk.Label] = {}
+
+        # Serialização de cada bloco tal como está gravado no JSON do modelo.
+        # É a referência dos indicadores: igual = ✓ salvo, diferente = ● alterado.
+        self._referencia_blocos: dict[str, str] = {}
+
+        # Entry de cada campo obrigatório do Bloco C, indexado pelo rótulo do
+        # campo (o mesmo texto usado na validação). O rótulo é texto: dá para
+        # usar como chave, coisa que a `StringVar` não é (sem `__hash__`).
+        self._entradas_por_rotulo: dict[str, ttk.Entry] = {}
+
+        # Último PDF gerado com sucesso no lote, para o rótulo de atalho do
+        # Bloco D. Guarda o `Path` (e não o texto exibido) porque o rótulo é
+        # truncado para caber na largura da janela.
+        self._ultimo_arquivo: Path | None = None
+
         # Quantas palestras a planilha tem, para o rótulo do bloco 1.
         self._total_palestras = 0
 
@@ -581,8 +992,13 @@ class Aplicacao(tk.Tk):
         self._tamanho_preview: tuple[int, int] = (0, 0)
 
         self._criar_variaveis()
-        self._montar_widgets()
+        # Os estilos vêm antes dos widgets: assim a fonte base e os estilos de
+        # título/link já estão registrados quando os primeiros widgets nascem.
         self._criar_estilos()
+        self._montar_widgets()
+        # Boas-vindas do primeiro uso: só AGENDA (after de 500 ms), nunca abre
+        # dentro do __init__ — a janela principal precisa aparecer primeiro.
+        self._verificar_primeira_execucao()
         self._iniciar_loop_eventos()
 
         # Os modelos são carregados em segundo plano; a interface já aparece.
@@ -615,6 +1031,10 @@ class Aplicacao(tk.Tk):
         self._var_coordenador = tk.StringVar(value="")
         self._var_cargo_coordenador = tk.StringVar(value="Coordenador(a) do Evento")
 
+        # Assinatura do coordenador: caminho absoluto do arquivo copiado para
+        # a pasta de assinaturas da pasta de dados (ou "" quando não há).
+        self._var_assinatura = tk.StringVar(value="")
+
         # Guarda o último valor selecionado no combo de palestras,
         # para decidir se o nome_palestra deve ser auto-preenchido.
         self._ultima_palestra_combo: str = ""
@@ -627,10 +1047,28 @@ class Aplicacao(tk.Tk):
         container = ttk.Frame(self, padding=(10, 10, 10, 6))
         container.pack(fill="both", expand=True)
         container.columnconfigure(0, weight=1)
-        container.rowconfigure(0, weight=1)
+        container.rowconfigure(1, weight=1)
+
+        # Cabeçalho: título e subtítulo acima do Notebook. O título identifica
+        # a ferramenta num `.exe` (sem barra de janela com o nome do script),
+        # e o subtítulo fixa qual projeto o certificado está servindo.
+        cabecalho = ttk.Frame(container)
+        cabecalho.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        cabecalho.columnconfigure(0, weight=1)
+        ttk.Label(cabecalho, text=TITULO_APLICACAO, style="Titulo.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(cabecalho, text=SUBTITULO_APLICACAO, style="Subtitulo.TLabel").grid(
+            row=1, column=0, sticky="w"
+        )
+        # Ajuda sempre à mão, no canto direito do cabeçalho: quem travou no
+        # fluxo não precisa procurar menu nenhum.
+        ttk.Button(cabecalho, text="Ajuda", command=self._mostrar_ajuda).grid(
+            row=0, column=1, rowspan=2, sticky="ne", padx=(12, 0)
+        )
 
         abas = ttk.Notebook(container)
-        abas.grid(row=0, column=0, sticky="nsew")
+        abas.grid(row=1, column=0, sticky="nsew")
 
         aba_gerar = ttk.Frame(abas, padding=10)
         aba_editar = ttk.Frame(abas, padding=10)
@@ -649,10 +1087,313 @@ class Aplicacao(tk.Tk):
 
     def _criar_estilos(self) -> None:
         """Registra os estilos ttk usados na interface."""
+        # Fonte base: o style "." alcança todo widget ttk que não declara a
+        # sua própria fonte, e assim o 11 pt vale para os rótulos, botões,
+        # entradas e combos sem repetir a família em cada chamada.
+        self.style.configure(".", font=FONTE_BASE)
         self.style.configure("Primario.TButton", font=("Segoe UI", 12, "bold"), padding=(18, 10))
         self.style.configure("CampoRotulo.TLabel", font=("Segoe UI", 9, "bold"))
         self.style.configure("Miniatura.TLabel", relief="solid", borderwidth=1)
         self.style.configure("Secundario.TLabel", foreground="#666666")
+        # Ajuda contextual da aba de edição: cinza e 9 pt, para orientar sem
+        # competir com os rótulos dos campos.
+        self.style.configure("Ajuda.TLabel", font=("Segoe UI", 9), foreground="#666666")
+        self.style.configure("Titulo.TLabel", font=FONTE_TITULO, foreground="#1f3b63")
+        self.style.configure("Subtitulo.TLabel", font=FONTE_SUBTITULO, foreground="#666666")
+        self.style.configure("Link.TLabel", font=("Segoe UI", 11, "underline"), foreground="#0b57d0")
+
+        # Campo obrigatório em falta, realçado pela validação. O fundo amarelado
+        # é o mesmo tom do tooltip: é o sinal que o Tk usa para "preste atenção
+        # aqui" sem depender de bordas coloridas que o tema pudesse sobrescrever.
+        self.style.configure("Destaque.TEntry", fieldbackground="#ffe9a3")
+        self.style.map(
+            "Destaque.TEntry",
+            fieldbackground=[("focus", "#fff3cd")],
+        )
+
+        # Cartões numerados da janela de boas-vindas: fundo cinza-claro para
+        # separar os passos do fundo da janela, sem borda pesada. O `clam`
+        # honra o `background` nos Labelframe, e os rótulos dentro deles
+        # precisam da mesma cor para o cartão não "furado" por um retângulo.
+        self.style.configure("Cartao.TLabelframe", background="#F5F5F5", borderwidth=0)
+        self.style.configure("Cartao.TLabelframe.Label", background="#F5F5F5")
+        self.style.configure("Cartao.TLabel", background="#F5F5F5")
+
+    # -- Primeira execução e ajuda --------------------------------------
+    def _verificar_primeira_execucao(self) -> None:
+        """
+        Agenda a janela de boas-vindas quando ela nunca foi mostrada.
+
+        O marcador `bem_vindo_mostrado.json` na pasta de dados é a única
+        memória do primeiro uso. A janela não abre dentro do `__init__`:
+        o `after(500, ...)` deixa a janela principal aparecer antes do
+        convite, sem travar nada (não há `grab_set` em lugar nenhum).
+
+        Falhas de leitura são registradas em stderr e engolidas: sem
+        marcador legível o pior caso é ver a janela mais uma vez.
+        """
+        try:
+            caminho = armazenamento.obter_pasta_dados() / ARQUIVO_BEM_VINDO
+            if caminho.exists():
+                return
+        except OSError as erro:
+            print(
+                f"[gui] não foi possível checar a primeira execução: {erro}",
+                file=sys.stderr,
+            )
+            return
+
+        self.after(500, self._mostrar_bem_vindo)
+
+    def _mostrar_bem_vindo(self) -> None:
+        """
+        Abre a janela de boas-vindas do primeiro uso (não modal).
+
+        Três passos numerados na ordem real do fluxo — modelo, planilha,
+        geração —, cada um com a rotina que o executaria na janela
+        principal. A janela NÃO usa `grab_set`: o operador pode ignorá-la
+        e trabalhar na janela principal por baixo; ela some sozinha quando
+        o programa fecha.
+
+        O marcador de "não mostrar de novo" é gravado no FECHAMENTO
+        (ver `_fechar_bem_vindo`), nunca na abertura — abrir e matar o
+        programa não pode contar como "o usuário concordou em não ver".
+        """
+        atual = getattr(self, "_janela_bem_vindo", None)
+        if atual is not None:
+            try:
+                if atual.winfo_exists():
+                    return
+            except tk.TclError:
+                pass
+
+        janela = tk.Toplevel(self)
+        self._janela_bem_vindo = janela
+        janela.title("Bem-vindo")
+        janela.resizable(False, False)
+        janela.transient(self)
+        janela.protocol("WM_DELETE_WINDOW", self._fechar_bem_vindo)
+
+        # Centrada na janela principal (limitada à borda da tela): o convite
+        # precisa ser a primeira coisa que os olhos encontram.
+        largura, altura = 600, 500
+        x = max(self.winfo_rootx() + (self.winfo_width() - largura) // 2, 0)
+        y = max(self.winfo_rooty() + (self.winfo_height() - altura) // 2, 0)
+        janela.geometry(f"{largura}x{altura}+{x}+{y}")
+
+        # Estado do checkbutton: False (padrão) = grava marcador ao fechar.
+        self._var_bem_vindo_mostrar = tk.BooleanVar(value=False)
+
+        corpo = ttk.Frame(janela, padding=(24, 16, 24, 12))
+        corpo.pack(fill="both", expand=True)
+
+        ttk.Label(corpo, text="📜", font=("Segoe UI Emoji", 36)).pack(pady=(0, 2))
+        ttk.Label(
+            corpo, text="Bem-vindo ao Gerador de Certificados", font=FONTE_TITULO
+        ).pack()
+        ttk.Label(
+            corpo, text="Três passos para começar", style="Secundario.TLabel"
+        ).pack(pady=(2, 10))
+
+        self._cartao_boas_vindas(
+            corpo,
+            "1. Importe seu modelo de certificado",
+            "Clique em \"Importar modelo...\" na aba Gerar Certificados. "
+            "Se ainda não tem um PDF, o programa já criou um modelo de "
+            "exemplo para você começar.",
+            "Importar agora",
+            lambda: self._fechar_bem_vindo(self._importar_modelo),
+        )
+        self._cartao_boas_vindas(
+            corpo,
+            "2. Selecione a planilha de participantes",
+            "Arquivo .csv ou .xlsx exportado do Google Forms.",
+            "Selecionar planilha",
+            lambda: self._fechar_bem_vindo(self.selecionar_csv),
+        )
+        self._cartao_boas_vindas(
+            corpo,
+            "3. Gere os certificados",
+            "Preencha os dados do evento, escolha o modelo e clique em "
+            "\"GERAR TODOS\". Os PDFs aparecem na pasta de saída.",
+            None,
+            None,
+        )
+
+        rodape = ttk.Frame(corpo)
+        rodape.pack(fill="x", pady=(10, 0))
+        ttk.Checkbutton(
+            rodape,
+            text="Mostrar esta janela na próxima vez",
+            variable=self._var_bem_vindo_mostrar,
+        ).pack(side="left")
+        # `pack(side="right")` em ordem inversa: o último empacotado fica
+        # mais à esquerda, então "Começar a usar" termina no canto direito.
+        ttk.Button(
+            rodape, text="Começar a usar", style="Primario.TButton",
+            command=self._fechar_bem_vindo,
+        ).pack(side="right")
+        ttk.Button(
+            rodape, text="Ver ajuda completa", command=self._mostrar_ajuda
+        ).pack(side="right", padx=(0, 8))
+
+    def _cartao_boas_vindas(
+        self,
+        pai: ttk.Frame,
+        titulo: str,
+        descricao: str,
+        rotulo_botao: str | None,
+        acao: Callable[[], None] | None,
+    ) -> None:
+        """
+        Cria um cartão numerado da janela de boas-vindas.
+
+        Args:
+            pai: Frame onde o cartão é empacotado.
+            titulo: Título em negrito ("1. Importe seu modelo...").
+            descricao: Texto de orientação, quebrado em várias linhas.
+            rotulo_botao: Rótulo do botão de ação, ou None sem botão
+                (o passo 3 não tem ação isolada — ele é o fluxo inteiro).
+            acao: Rotina do botão, ou None quando não há botão.
+        """
+        cartao = ttk.Labelframe(pai, text="", padding=(12, 8, 12, 8), style="Cartao.TLabelframe")
+        cartao.pack(fill="x", pady=(0, 6))
+        cartao.columnconfigure(0, weight=1)
+
+        ttk.Label(cartao, text=titulo, font=("Segoe UI", 11, "bold"), style="Cartao.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(
+            cartao, text=descricao, wraplength=500, justify="left", style="Cartao.TLabel"
+        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
+
+        if rotulo_botao is not None and acao is not None:
+            ttk.Button(cartao, text=rotulo_botao, command=acao).grid(
+                row=2, column=0, sticky="w", pady=(6, 0)
+            )
+
+    def _fechar_bem_vindo(self, acao: Callable[[], None] | None = None) -> None:
+        """
+        Fecha a janela de boas-vindas e grava a escolha do operador.
+
+        Com o checkbutton desmarcado (padrão), cria o marcador
+        `bem_vindo_mostrado.json` e a janela não abre mais; com ele
+        marcado, nenhum arquivo é gravado e ela volta no próximo start.
+        Fechar com o X da janela conta como desmarcada — quem não marcou
+        "mostrar de novo" não deve ser punido com a janela para sempre.
+
+        Args:
+            acao: Rotina a executar em seguida (ex.: abrir o diálogo de
+                importação). Roda via `after(100, ...)` para a janela
+                se destruir antes de o diálogo abrir.
+        """
+        try:
+            mostrar_de_novo = bool(
+                getattr(self, "_var_bem_vindo_mostrar", None)
+                and self._var_bem_vindo_mostrar.get()
+            )
+            if not mostrar_de_novo:
+                caminho = armazenamento.obter_pasta_dados() / ARQUIVO_BEM_VINDO
+                conteudo = {"versao": 1, "mostrado_em": time.strftime("%Y-%m-%d")}
+                with caminho.open("w", encoding="utf-8", newline="\n") as arquivo:
+                    json.dump(conteudo, arquivo, indent=2, ensure_ascii=False)
+                    arquivo.write("\n")
+        except (OSError, tk.TclError) as erro:
+            print(
+                f"[gui] não foi possível gravar o marcador da boas-vindas: {erro}",
+                file=sys.stderr,
+            )
+
+        janela = getattr(self, "_janela_bem_vindo", None)
+        if janela is not None:
+            try:
+                janela.destroy()
+            except tk.TclError:
+                pass
+            self._janela_bem_vindo = None
+
+        if acao is not None:
+            self.after(100, acao)
+
+    def _mostrar_ajuda(self) -> None:
+        """
+        Abre a janela de ajuda completa (não modal).
+
+        O texto vem de `exemplo.texto_ajuda()`, que interpola os caminhos
+        reais da máquina. O widget é somente leitura: dá para selecionar e
+        copiar, mas não editar. Um botão copia o caminho da pasta de dados
+        para a área de transferência — o atalho mais pedido de quem está
+        começando.
+        """
+        atual = getattr(self, "_janela_ajuda", None)
+        if atual is not None:
+            try:
+                if atual.winfo_exists():
+                    atual.lift()
+                    return
+            except tk.TclError:
+                pass
+
+        janela = tk.Toplevel(self)
+        self._janela_ajuda = janela
+        janela.title("Ajuda")
+        janela.geometry("720x620")
+        janela.minsize(560, 420)
+        janela.transient(self)
+        janela.protocol("WM_DELETE_WINDOW", janela.destroy)
+
+        moldura = ttk.Frame(janela, padding=(12, 10, 12, 8))
+        moldura.pack(fill="both", expand=True)
+
+        # Barra empacotada antes da caixa: a caixa ocupa a coluna que sobra
+        # (mesmo truque da janela de erro de prévia, em `_abrir_erro_preview`).
+        barra = ttk.Scrollbar(moldura, orient="vertical")
+        barra.pack(side="right", fill="y")
+
+        caixa = tk.Text(
+            moldura,
+            wrap="word",
+            font=FONTE_BASE,
+            yscrollcommand=barra.set,
+            relief="solid",
+            borderwidth=1,
+            padx=10,
+            pady=8,
+        )
+        caixa.pack(side="left", fill="both", expand=True)
+        barra.configure(command=caixa.yview)
+
+        caixa.insert("1.0", exemplo.texto_ajuda())
+        caixa.configure(state="disabled")
+
+        rodape = ttk.Frame(janela, padding=(12, 8, 12, 10))
+        rodape.pack(fill="x")
+
+        def copiar_pasta_dados() -> None:
+            """Copia o caminho da pasta de dados para a área de transferência."""
+            try:
+                caminho = str(armazenamento.obter_pasta_dados())
+            except OSError as erro:
+                messagebox.showerror(
+                    "Ajuda",
+                    f"Não foi possível obter a pasta de dados:\n{erro}",
+                    parent=janela,
+                )
+                return
+            self.clipboard_clear()
+            self.clipboard_append(caminho)
+            messagebox.showinfo(
+                "Ajuda",
+                "Caminho copiado para a área de transferência:\n" + caminho,
+                parent=janela,
+            )
+
+        ttk.Button(rodape, text="Fechar", command=janela.destroy).pack(side="right")
+        ttk.Button(
+            rodape,
+            text="Copiar caminho da pasta de dados",
+            command=copiar_pasta_dados,
+        ).pack(side="right", padx=(0, 8))
 
     # -- Aba 1: blocos -------------------------------------------------
     def _criar_bloco_dados(self, pai: ttk.Frame) -> None:
@@ -673,6 +1414,11 @@ class Aplicacao(tk.Tk):
             width=20,
         )
         self._botao_selecionar_csv.grid(row=0, column=0, sticky="w")
+        _criar_tooltip(
+            self._botao_selecionar_csv,
+            "Escolhe a planilha de participantes.\n"
+            "Aceita .csv (Google Forms) e .xlsx (Excel).",
+        )
 
         ttk.Label(quadro, textvariable=self._var_caminho).grid(
             row=0, column=1, sticky="w", padx=(10, 0)
@@ -720,14 +1466,27 @@ class Aplicacao(tk.Tk):
         self._combo_modelo.grid(row=0, column=3, sticky="ew", padx=(8, 12))
         self._combo_modelo.bind("<<ComboboxSelected>>", self._ao_trocar_modelo)
 
+        # Importar e Atualizar ficam lado a lado: são as duas ações que mudam
+        # a lista de modelos. A importação é o caminho principal num `.exe`,
+        # onde o operador não tem acesso à pasta de instalação.
+        self._botao_importar_modelo = ttk.Button(
+            quadro, text="Importar modelo...", width=18, command=self._importar_modelo
+        )
+        self._botao_importar_modelo.grid(row=0, column=4, sticky="e")
+        _criar_tooltip(
+            self._botao_importar_modelo,
+            "Copia um PDF (e o seu JSON, se houver) para\n"
+            "a pasta de modelos deste usuário.",
+        )
+
         self._botao_atualizar_modelos = ttk.Button(
             quadro, text="Atualizar", width=10, command=self._recarregar_modelos
         )
-        self._botao_atualizar_modelos.grid(row=0, column=4, sticky="e")
+        self._botao_atualizar_modelos.grid(row=0, column=5, sticky="e", padx=(6, 0))
 
         # Miniatura do modelo, preenchida ao selecionar.
         self._rotulo_miniatura = ttk.Label(quadro, style="Miniatura.TLabel", text="")
-        self._rotulo_miniatura.grid(row=1, column=4, rowspan=2, sticky="ne", pady=(6, 0))
+        self._rotulo_miniatura.grid(row=1, column=5, rowspan=2, sticky="ne", pady=(6, 0))
 
         ttk.Label(quadro, textvariable=self._var_palestra_contagem).grid(
             row=1, column=0, columnspan=4, sticky="w", pady=(4, 0)
@@ -793,6 +1552,47 @@ class Aplicacao(tk.Tk):
                 self._adicionar_placeholder(entrada, var, placeholder)
             chave = label.rstrip(":").lower().replace(" ", "_").replace("/", "").strip("_")
             self._entradas_evento[chave] = entrada
+            # Mapa rótulo -> Entry: é ele que a validação usa para focar o
+            # primeiro campo obrigatório em falta. O rótulo entra SEM os
+            # dois-pontos finais, que são só pontuação do grid.
+            self._entradas_por_rotulo[label.rstrip(":")] = entrada
+
+        # Assinatura do coordenador — imagem opcional, escolhida por arquivo e
+        # usada pelo bloco "assinatura" do modelo (schema v2). O Entry é
+        # somente leitura: o caminho vem do diálogo, não é digitado, e o
+        # arquivo é copiado para a pasta de assinaturas dos dados do usuário.
+        ttk.Label(quadro, text="Assinatura (imagem):").grid(
+            row=4, column=2, sticky="w", padx=(12, 4), pady=(6, 0)
+        )
+        entrada_assinatura = ttk.Entry(quadro, textvariable=self._var_assinatura, state="readonly")
+        entrada_assinatura.grid(row=4, column=3, sticky="ew", pady=(6, 0))
+        self._entrada_assinatura = entrada_assinatura
+
+        self._botao_escolher_assinatura = ttk.Button(
+            quadro, text="Escolher imagem...", command=self._escolher_assinatura
+        )
+        self._botao_escolher_assinatura.grid(row=4, column=4, sticky="w", padx=(6, 0), pady=(6, 0))
+
+        self._botao_remover_assinatura = ttk.Button(
+            quadro, text="Remover", command=self._remover_assinatura
+        )
+        self._botao_remover_assinatura.grid(row=4, column=5, sticky="w", padx=(6, 0), pady=(6, 0))
+
+        _criar_tooltip(
+            entrada_assinatura,
+            "Caminho da imagem copiada para a pasta\nde assinaturas dos dados do usuário.",
+        )
+        _criar_tooltip(
+            self._botao_escolher_assinatura,
+            "Escolhe a imagem da assinatura. O arquivo é\n"
+            "COPIADO para a pasta de assinaturas, e o\n"
+            "caminho é aplicado no bloco 'assinatura' do modelo.",
+        )
+        _criar_tooltip(
+            self._botao_remover_assinatura,
+            "Apaga a assinatura dos dados do evento\n"
+            "(o arquivo copiado fica na pasta).",
+        )
 
     @staticmethod
     def _adicionar_placeholder(entrada: ttk.Entry, var: tk.StringVar, texto: str) -> None:
@@ -882,9 +1682,52 @@ class Aplicacao(tk.Tk):
             row=2, column=0, columnspan=4, sticky="w"
         )
 
+        # Rótulo do último certificado gerado. Fica oculto até o primeiro lote
+        # terminar e vira atalho: um clique abre o PDF no leitor padrão, que é
+        # a verificação natural depois de gerar.
+        self._var_ultimo_arquivo = tk.StringVar(value="")
+        self._rotulo_ultimo_arquivo = ttk.Label(
+            quadro,
+            textvariable=self._var_ultimo_arquivo,
+            style="Link.TLabel",
+            cursor="hand2",
+        )
+        self._rotulo_ultimo_arquivo.grid(row=3, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        self._rotulo_ultimo_arquivo.grid_remove()
+        self._rotulo_ultimo_arquivo.bind("<Button-1>", self._abrir_ultimo_arquivo)
+        _criar_tooltip(
+            self._rotulo_ultimo_arquivo,
+            "Último certificado gerado no lote.\nClique para abrir no leitor de PDF.",
+        )
+
+        _criar_tooltip(
+            self._botao_gerar,
+            "Gera um PDF por participante do filtro atual\n"
+            "e grava na pasta de saída.",
+        )
+        _criar_tooltip(
+            self._botao_preview,
+            "Gera e abre o certificado do primeiro\nparticipante filtrado.",
+        )
+        _criar_tooltip(
+            self._botao_preview_aleatorio,
+            "Sorteia cinco participantes e abre os cinco:\n"
+            "é a prévia do caso mais apertado (nome longo).",
+        )
+        _criar_tooltip(
+            self._botao_pasta,
+            "Abre a pasta onde os certificados\nsão gravados.",
+        )
+
     def _criar_bloco_registro(self, pai: ttk.Frame) -> None:
         """
         Cria a área de registro no rodapé da aba de geração.
+
+        O `Text` é somente leitura e recebe uma tag por nível (`log-info`,
+        `log-sucesso`, `log-aviso`, `log-erro`): a cor é gravada junto com a
+        linha, então rolar o histórico não altera nada. A fonte monoespaçada
+        alinha os horários em coluna — é o que torna o registro legível quando
+        há uma linha por certificado.
 
         Args:
             pai: Frame da aba de geração.
@@ -894,12 +1737,21 @@ class Aplicacao(tk.Tk):
         quadro.columnconfigure(0, weight=1)
         quadro.rowconfigure(0, weight=1)
 
-        area = tk.Text(quadro, height=7, wrap="word", state="disabled", font=("Consolas", 9))
+        area = tk.Text(quadro, height=7, wrap="word", state="disabled", font=FONTE_LOG)
         area.grid(row=0, column=0, sticky="nsew")
+
+        for nivel, cor in CORES_LOG.items():
+            area.tag_configure(f"log-{nivel}", foreground=cor)
 
         rolagem = ttk.Scrollbar(quadro, orient="vertical", command=area.yview)
         rolagem.grid(row=0, column=1, sticky="ns")
         area.configure(yscrollcommand=rolagem.set)
+
+        _criar_tooltip(
+            area,
+            "Registro da sessão.\n"
+            "ℹ informação   ✓ sucesso   ⚠ aviso   ✗ erro",
+        )
 
         self._registro = area
 
@@ -957,6 +1809,47 @@ class Aplicacao(tk.Tk):
         ttk.Button(
             cabecalho, text="Recarregar do JSON", command=self._recarregar_campos
         ).grid(row=0, column=1, sticky="e")
+
+        # Gestão dos blocos do schema v2: o conjunto de blocos é editável pela
+        # mesma interface que edita cada bloco, para que a calibração não
+        # dependa de editar o JSON à mão. Os três botões só fazem sentido no
+        # schema v2 — em v1 eles avisam e não alteram nada.
+        ttk.Button(
+            cabecalho, text="Adicionar bloco...", command=self._adicionar_bloco
+        ).grid(row=0, column=2, sticky="e", padx=(6, 0))
+
+        ttk.Button(
+            cabecalho, text="Remover bloco...", command=self._remover_bloco
+        ).grid(row=0, column=3, sticky="e", padx=(6, 0))
+
+        botao_preset = ttk.Button(
+            cabecalho,
+            text="Preset: rodapé de assinatura",
+            command=self._aplicar_preset_rodape,
+        )
+        botao_preset.grid(row=0, column=4, sticky="e", padx=(6, 0))
+
+        # Atalho do rodapé: cria SÓ o bloco de imagem da assinatura, para quem
+        # já tem as linhas de nome e cidade calibradas e quer a imagem sem
+        # refazer o preset inteiro.
+        botao_adicionar_assinatura = ttk.Button(
+            cabecalho,
+            text="Adicionar assinatura",
+            command=self._adicionar_assinatura,
+        )
+        botao_adicionar_assinatura.grid(row=0, column=5, sticky="e", padx=(6, 0))
+
+        _criar_tooltip(
+            botao_preset,
+            "Cria (ou substitui) os três blocos do rodapé:\n"
+            "assinatura, cidade/data e coordenador,\n"
+            "nas posições relativas da página.",
+        )
+        _criar_tooltip(
+            botao_adicionar_assinatura,
+            "Cria só o bloco 'assinatura' (imagem),\n"
+            "logo acima da linha do coordenador.",
+        )
 
         # Área rolável: um modelo pode ter muitos campos.
         self._area_campos, _ = self._criar_area_rolavel(direita)
@@ -1039,10 +1932,15 @@ class Aplicacao(tk.Tk):
         """Abre o diálogo para escolher a planilha de participantes."""
         caminho = filedialog.askopenfilename(
             title="Selecionar planilha de participantes",
+            initialdir=_pasta_do_ultimo_arquivo(TIPO_RECENTE_CSV),
             filetypes=TIPOS_PLANILHA,
         )
         if not caminho:
             return
+
+        # O caminho vira a pasta de origem da próxima vez que o diálogo abrir:
+        # quem gera certificado evento após evento trabalha na mesma pasta.
+        armazenamento.registrar_caminho_recente(TIPO_RECENTE_CSV, caminho)
 
         self._var_caminho.set(_truncar(caminho))
         self._var_carregando.set("Carregando a planilha...")
@@ -1124,7 +2022,7 @@ class Aplicacao(tk.Tk):
         self._popular_palestras()
         self._atualizar_contagem_participantes()
         self._atualizar_estado_da_interface()
-        self._log(f"Planilha carregada: {caminho.name}.")
+        self._log(f"Planilha carregada: {caminho.name}.", nivel="sucesso")
         # O usuário pode ter pedido para sair enquanto o arquivo era lido.
         self._encerrar_se_pendente()
 
@@ -1154,7 +2052,8 @@ class Aplicacao(tk.Tk):
             self._total_palestras = 1
             self._log(
                 "Planilha sem coluna de palestra: use 'Nome da palestra no "
-                "certificado' no bloco 3."
+                "certificado' no bloco 3.",
+                nivel="aviso",
             )
         else:
             self._rotulo_sem_palestra.grid_remove()
@@ -1225,13 +2124,113 @@ class Aplicacao(tk.Tk):
     # ------------------------------------------------------------------
     # Ações: modelos
     # ------------------------------------------------------------------
+    def _importar_modelo(self) -> None:
+        """
+        Importa um modelo em PDF de qualquer lugar do computador.
+
+        O arquivo é COPIADO para a pasta de modelos do usuário, e não apenas
+        referenciado: um PDF que o operador apaga ou move não pode quebrar o
+        programa depois, e a referência por caminho absoluto não sobrevive à
+        reinstalação do programa.
+
+        Se houver um JSON de mesmo nome ao lado do PDF na pasta de origem, ele
+        vem junto — é onde estão as posições dos campos, e sem ele o modelo
+        entra com a distribuição automática.
+
+        Ao final, o modelo recém-importado é o selecionado: importar e já
+        querer usar é o caminho normal.
+        """
+        origem = filedialog.askopenfilename(
+            title="Importar modelo de certificado",
+            filetypes=TIPOS_MODELO,
+        )
+        if not origem:
+            return
+
+        caminho_origem = Path(origem)
+
+        try:
+            pasta_modelos = armazenamento.obter_pasta_modelos()
+        except OSError as erro:
+            messagebox.showerror(
+                "Não foi possível importar o modelo",
+                _mensagem_de_erro(erro, "Falha ao acessar a pasta de modelos."),
+            )
+            return
+
+        destino = pasta_modelos / caminho_origem.name
+        # Importar de novo o arquivo que já está na pasta de modelos não é
+        # erro: é só uma seleção. Sem esta checagem, o `shutil.copy2` levanta
+        # `SameFileError` ao copiar um arquivo para cima dele mesmo.
+        mesmo_arquivo = destino.exists() and destino.resolve() == caminho_origem.resolve()
+
+        if destino.exists() and not mesmo_arquivo:
+            substituir = messagebox.askyesno(
+                "Modelo já existe",
+                f"Já existe um modelo chamado '{destino.name}' na pasta de modelos.\n\n"
+                "Substituir pelo arquivo escolhido?",
+            )
+            if not substituir:
+                return
+
+        if not mesmo_arquivo:
+            try:
+                shutil.copy2(caminho_origem, destino)
+            except OSError as erro:
+                messagebox.showerror(
+                    "Não foi possível importar o modelo",
+                    _mensagem_de_erro(erro, "Falha ao copiar o arquivo."),
+                )
+                return
+
+        # O JSON de metadados é irmão do PDF e tem o mesmo nome-base.
+        caminho_json = caminho_origem.with_suffix(".json")
+        copiou_json = False
+        if caminho_json.is_file():
+            destino_json = pasta_modelos / caminho_json.name
+            if destino_json.resolve() != caminho_json.resolve():
+                try:
+                    shutil.copy2(caminho_json, destino_json)
+                    copiou_json = True
+                except OSError as erro:
+                    self._log(
+                        f"Não foi possível copiar '{caminho_json.name}': {erro}",
+                        nivel="aviso",
+                    )
+
+        armazenamento.registrar_caminho_recente(TIPO_RECENTE_MODELO, destino)
+        self._log(f"Modelo importado: {destino.name}.", nivel="sucesso")
+        if copiou_json:
+            self._log(f"Metadados importados: {caminho_json.name}.")
+
+        # Recarrega a lista e deixa o modelo novo selecionado nos dois seletores.
+        self._var_modelo.set(destino.name)
+        self._var_modelo_edicao.set(destino.name)
+        self._recarregar_modelos()
+
+        if mesmo_arquivo:
+            messagebox.showinfo(
+                "Modelo selecionado",
+                f"'{destino.name}' já estava na pasta de modelos.\n\n"
+                f"Ele foi selecionado e a miniatura foi atualizada.",
+            )
+            return
+
+        messagebox.showinfo(
+            "Modelo importado",
+            f"'{destino.name}' foi importado.\n\n"
+            f"Ele já está selecionado e a miniatura foi atualizada.\n\n"
+            f"Os modelos ficam em:\n{destino.parent}",
+        )
+
     def _recarregar_modelos(self) -> None:
         """Repopula os seletores de modelo das duas abas."""
         try:
             nomes = templates.listar_modelos()
         except Exception as erro:  # noqa: BLE001
             messagebox.showerror(
-                "Erro ao listar modelos", _mensagem_de_erro(erro, "Falha ao ler templates/.")
+                "Erro ao listar modelos",
+                _mensagem_de_erro(erro, "Falha ao ler a pasta de modelos."),
             )
             return
 
@@ -1239,8 +2238,12 @@ class Aplicacao(tk.Tk):
         self._combo_modelo_edicao["values"] = nomes
 
         if not nomes:
-            self._var_status.set("Nenhum modelo encontrado em templates/")
-            self._log("A pasta templates/ está vazia. Coloque um PDF de modelo lá.")
+            self._var_status.set("Nenhum modelo importado ainda")
+            self._log(
+                "Nenhum modelo disponível. Use 'Importar modelo...' para trazer "
+                "um PDF de certificado.",
+                nivel="aviso",
+            )
             return
 
         # Seleciona o primeiro apenas se nada estiver escolhido ainda.
@@ -1359,6 +2362,7 @@ class Aplicacao(tk.Tk):
             titulo_evento=TITULO_PADRAO,
             data_evento=data_evento,
             carga_horaria_padrao=carga,
+            # O padrão "saida/" é resolvido para a pasta de dados do usuário.
             pasta_saida="saida/",
             sobrescrever=False,
             dados_evento=dados_evento,
@@ -1415,33 +2419,61 @@ class Aplicacao(tk.Tk):
 
     def _validar_antes_de_gerar(self) -> str | None:
         """
-        Verifica se há tudo o que é preciso para gerar.
+        Verifica se há tudo o que é preciso para gerar (ou pré-visualizar).
 
-        Além das verificações de planilha e modelo, valida todos os campos
-        obrigatórios do Bloco C ("Dados do evento"). O único campo opcional
-        é "Data de emissão" (vazio → o gerador usa a data de hoje).
+        A validação é COMPLETA: ela não pára no primeiro problema. Corrigir um
+        campo por vez, fechar a caixa, tentar de novo e descobrir outro é o
+        ciclo mais lento que existe; aqui todos os itens entram na mesma
+        mensagem, numerados, e o operador resolve tudo de uma vez.
+
+        Além de listar, o PRIMEIRO problema recebe o foco: um campo obrigatório
+        em falta do Bloco C ganha foco e realce amarelo por alguns segundos, e
+        um problema anterior (planilha, modelo, palestra) leva o foco ao
+        controle correspondente do bloco em que ele está. A frase "O campo foi
+        destacado na tela." só entra na mensagem quando foi um campo de texto
+        que recebeu o realce — prometer um destaque que não existe confunde
+        mais do que ajuda.
+
+        O único campo opcional é "Data de emissão" (vazio → o gerador usa a
+        data de hoje).
 
         Returns:
-            str | None: A mensagem do primeiro problema encontrado, ou None
-            quando está tudo certo.
+            str | None: Mensagem com todos os problemas, ou None quando está
+            tudo certo.
         """
+        problemas: list[str] = []
+        # Controle do primeiro problema NÃO-campo (planilha/modelo/palestra) e
+        # Entry do primeiro campo em falta. Só um dos dois recebe foco: o foco
+        # acompanha a ordem dos problemas listados.
+        foco: tk.Widget | None = None
+        primeiro_campo: ttk.Entry | None = None
+
         if self.dados_state.get("caminho_csv") is None:
-            return "Selecione uma planilha de participantes no bloco 1."
+            problemas.append("Selecione uma planilha de participantes no bloco 1.")
+            foco = self._botao_selecionar_csv
 
         if self.dados_state.get("modelo") is None:
-            return "Selecione um modelo de certificado no bloco 2 (Seleção)."
+            problemas.append("Selecione um modelo de certificado no bloco 2 (Seleção).")
+            if foco is None:
+                foco = self._combo_modelo
 
         # Escolher palestra no Bloco B só é exigido quando a planilha tem a
         # coluna. Sem ela, quem diz o nome é o Bloco C, exigido logo abaixo.
         if self._tem_coluna_palestra() and not self._var_palestra.get().strip():
-            return "Escolha a palestra no bloco 2 (Seleção)."
+            problemas.append("Escolha a palestra no bloco 2 (Seleção).")
+            if foco is None:
+                foco = self._combo_palestra
 
-        if not self._participantes_filtrados():
-            return (
-                "Nenhum participante corresponde ao filtro atual.\n"
-                "Verifique a palestra escolhida e a opção 'apenas quem assistiu "
-                "completo'."
+        # Só vale falar de filtro quando a planilha já foi carregada: sem ela a
+        # lista é vazia por construção, e a mensagem de "sem participantes"
+        # viraria ruído ao lado da de "selecione a planilha".
+        if self._dados is not None and not self._participantes_filtrados():
+            problemas.append(
+                "Nenhum participante corresponde ao filtro atual. Verifique a "
+                "palestra escolhida e a opção 'apenas quem assistiu completo'."
             )
+            if foco is None:
+                foco = self._caixa_apenas_presentes
 
         # Bloco C — campos obrigatórios (em ordem de leitura do formulário).
         campos_obrigatorios = [
@@ -1455,12 +2487,73 @@ class Aplicacao(tk.Tk):
             (self._var_cargo_coordenador, "Cargo do coordenador"),
         ]
         for var, rotulo in campos_obrigatorios:
-            if not var.get().strip():
-                return (
-                    f"Preencha o campo '{rotulo}' no bloco 3 (Dados do evento)."
-                )
+            if var.get().strip():
+                continue
+            problemas.append(f"Preencha o campo '{rotulo}' no bloco 3 (Dados do evento).")
+            # O realce só acontece quando o campo é o primeiro problema: dois
+            # lugares marcados de uma vez é o mesmo que nenhum.
+            if foco is not None or primeiro_campo is not None:
+                continue
+            entrada = self._entradas_por_rotulo.get(rotulo)
+            if entrada is not None:
+                primeiro_campo = entrada
 
-        return None
+        if not problemas:
+            return None
+
+        # O foco vem antes da caixa de mensagem, para que o realce já esteja
+        # visível quando ela abrir.
+        if primeiro_campo is not None:
+            self._focar_campo_invalido(primeiro_campo)
+        elif foco is not None:
+            try:
+                foco.focus_set()
+            except tk.TclError:
+                pass
+
+        mensagem = "Antes de gerar, corrija o seguinte:\n" + "\n".join(
+            f"{indice}. {problema}"
+            for indice, problema in enumerate(problemas, start=1)
+        )
+        if primeiro_campo is not None:
+            mensagem += "\n\nO campo foi destacado na tela."
+        return mensagem
+
+    def _focar_campo_invalido(self, entrada: ttk.Entry) -> None:
+        """
+        Leva o foco ao campo vazio e o realça por alguns segundos.
+
+        O realce é o style "Destaque.TEntry" (fundo amarelo) aplicado por
+        tempo limitado: um campo permanentemente marcado deixa de chamar
+        atenção assim que todos os outros forem preenchidos.
+
+        Args:
+            entrada: Entry do campo em falta.
+        """
+        try:
+            entrada.configure(style="Destaque.TEntry")
+            entrada.focus_set()
+            entrada.icursor("end")
+        except tk.TclError:
+            # Widget derrubado entre a validação e o destaque: o foco é um
+            # conforto, não um requisito — a mensagem já foi montada.
+            return
+
+        entrada.after(4000, lambda alvo=entrada: self._reverter_destaque(alvo))
+
+    @staticmethod
+    def _reverter_destaque(entrada: ttk.Entry) -> None:
+        """
+        Devolve o campo ao style padrão depois do realce temporário.
+
+        Args:
+            entrada: Entry realçado.
+        """
+        try:
+            if entrada.winfo_exists():
+                entrada.configure(style="TEntry")
+        except tk.TclError:
+            pass
 
     def _atualizar_estado_da_interface(self) -> None:
         """Habilita ou desabilita os controles conforme o estado da aplicação."""
@@ -1490,6 +2583,16 @@ class Aplicacao(tk.Tk):
             state="normal" if not self._gerando else "disabled"
         )
 
+        # "Remover" assinatura só faz sentido quando há uma escolhida; os
+        # botões do Bloco C param durante um lote, quando o snapshot dos
+        # StringVars já foi tirado.
+        tem_assinatura = bool(self._var_assinatura.get().strip())
+        estado_assinatura = "disabled" if self._gerando else "normal"
+        self._botao_remover_assinatura.configure(
+            state="normal" if tem_assinatura and not self._gerando else "disabled"
+        )
+        self._botao_escolher_assinatura.configure(state=estado_assinatura)
+
     # ------------------------------------------------------------------
     # Ações: geração
     # ------------------------------------------------------------------
@@ -1510,12 +2613,16 @@ class Aplicacao(tk.Tk):
         self._gerados = 0
         self._var_progresso.set(0.0)
         self._var_status.set(f"Gerando 0/{len(participantes)}...")
+        # O atalho do último arquivo só volta quando houver um lote novo.
+        self._rotulo_ultimo_arquivo.grid_remove()
         self._atualizar_estado_da_interface()
         self._log(f"Iniciando a geração de {len(participantes)} certificado(s).")
 
         # Snapshot dos StringVars ANTES de iniciar a thread — inclui Bloco C.
         config = self._configuracao_atual()
         modelo_para_gerar = deepcopy(modelo)
+        self._reparar_assinatura_que_cobre_data(modelo_para_gerar)
+        self._aplicar_assinatura_no_modelo(modelo_para_gerar)
 
         self._iniciar_thread(
             lambda: self._worker_gerar(participantes, modelo_para_gerar, config),
@@ -1595,7 +2702,7 @@ class Aplicacao(tk.Tk):
         Gera e mostra a prévia de `quantidade` participantes do filtro atual.
 
         Cada participante vira uma Toplevel própria, com o certificado real
-        gerado em arquivo dentro de `saida/_pre-visualizacao/`. O PDF só é
+        gerado em arquivo dentro da pasta de pré-visualização. O PDF só é
         apagado quando a janela fecha, para que o botão "Abrir no leitor
         padrão" tenha o que abrir.
 
@@ -1635,6 +2742,8 @@ class Aplicacao(tk.Tk):
         # congelados, e não podem mudar enquanto a thread trabalha.
         config = self._configuracao_atual()
         modelo_para_previa = deepcopy(modelo)
+        self._reparar_assinatura_que_cobre_data(modelo_para_previa)
+        self._aplicar_assinatura_no_modelo(modelo_para_previa)
 
         self._var_status.set(f"Gerando {len(escolhidos)} prévia(s)...")
 
@@ -1685,9 +2794,14 @@ class Aplicacao(tk.Tk):
         self._iniciar_thread(trabalho, "pre-visualizar")
 
     def abrir_pasta_saida(self) -> None:
-        """Abre a pasta `saida/` no explorador de arquivos."""
+        """Abre a pasta de saída no explorador de arquivos.
+
+        A pasta é a `saida/` dentro da pasta de dados do usuário — a mesma em
+        que os certificados são gravados, porque `ConfiguracaoGeracao` usa o
+        caminho padrão `"saida/"`.
+        """
         try:
-            _abrir_pasta(gerador.obter_pasta_saida(self._configuracao_atual()))
+            _abrir_pasta(armazenamento.obter_pasta_saida_padrao())
         except OSError as erro:
             messagebox.showerror(
                 "Não foi possível abrir a pasta",
@@ -1695,12 +2809,278 @@ class Aplicacao(tk.Tk):
             )
 
     # ------------------------------------------------------------------
+    # Ações: assinatura do coordenador
+    # ------------------------------------------------------------------
+    def _abrir_ultimo_arquivo(self, _evento: Any = None) -> None:
+        """Abre o último certificado gerado no leitor padrão, sem lançar erro."""
+        if self._ultimo_arquivo is None:
+            return
+        _abrir_arquivo_com_protecao(self._ultimo_arquivo)
+
+    def _escolher_assinatura(self) -> None:
+        """
+        Escolhe a imagem da assinatura e a copia para a pasta de assinaturas.
+
+        O arquivo é COPIADO (e não apenas referenciado) para a pasta
+        `assinaturas/` da pasta de dados, com o nome fixo
+        `assinatura_coordenador.<ext>`. Assim o caminho gravado em
+        `config_evento.json` continua válido quando o programa é movido ou
+        reinstalado, e um `.exe` não depende de um arquivo solto no desktop.
+
+        O caminho escolhido é gravado em `config_evento.json` imediatamente,
+        e é ele que o bloco "assinatura" do modelo recebe na geração.
+        """
+        origem = filedialog.askopenfilename(
+            title="Escolher imagem da assinatura",
+            initialdir=_pasta_do_ultimo_arquivo(TIPO_RECENTE_ASSINATURA),
+            filetypes=TIPOS_ASSINATURA,
+        )
+        if not origem:
+            return
+
+        caminho_origem = Path(origem)
+
+        try:
+            pasta_assinaturas = armazenamento.obter_pasta_assinaturas()
+        except OSError as erro:
+            messagebox.showerror(
+                "Não foi possível usar a assinatura",
+                _mensagem_de_erro(erro, "Falha ao acessar a pasta de assinaturas."),
+            )
+            return
+
+        destino = pasta_assinaturas / f"assinatura_coordenador{caminho_origem.suffix.lower()}"
+        # O carimbo é capturado ANTES da cópia: o arquivo é sempre gravado
+        # sob o mesmo nome canônico, e só a comparação de conteúdo diz se a
+        # assinatura mudou de verdade (ver `_carimbo_de_arquivo`).
+        carimbo_antes = _carimbo_de_arquivo(destino)
+        # Escolher de novo o arquivo que já está na pasta não é erro: é só
+        # uma seleção. Sem esta checagem, o `shutil.copy2` levantaria
+        # `SameFileError` ao copiar um arquivo para cima dele mesmo.
+        mesmo_arquivo = destino.exists() and destino.resolve() == caminho_origem.resolve()
+
+        if destino.exists() and not mesmo_arquivo:
+            substituir = messagebox.askyesno(
+                "Assinatura já existe",
+                f"Já existe uma assinatura chamada '{destino.name}'.\n\n"
+                "Substituir pelo arquivo escolhido?",
+            )
+            if not substituir:
+                return
+
+        if not mesmo_arquivo:
+            try:
+                shutil.copy2(caminho_origem, destino)
+            except OSError as erro:
+                messagebox.showerror(
+                    "Não foi possível usar a assinatura",
+                    _mensagem_de_erro(erro, "Falha ao copiar o arquivo."),
+                )
+                return
+
+        armazenamento.registrar_caminho_recente(TIPO_RECENTE_ASSINATURA, destino)
+        self._var_assinatura.set(str(destino))
+        self._salvar_config_evento()
+        self._atualizar_estado_da_interface()
+
+        # Se a aba de edição já tem um bloco "assinatura", ele passa a apontar
+        # para o arquivo novo: o que o operador vê na prévia é o que sai.
+        if self._modelo_em_edicao is not None and self._modelo_em_edicao.versao == 2:
+            bloco = self._modelo_em_edicao.blocos.get(NOME_BLOCO_ASSINATURA)
+            if bloco is not None and bloco.get("tipo") == "imagem":
+                arquivo_mudou = (
+                    str(bloco.get("caminho", "")) != str(destino)
+                    or carimbo_antes != _carimbo_de_arquivo(destino)
+                )
+                bloco["caminho"] = str(destino)
+                if arquivo_mudou and self._posicionar_assinatura_acima_da_data(
+                    self._modelo_em_edicao, bloco
+                ):
+                    self._log(
+                        "Assinatura ajustada na zona do rodapé "
+                        "(entre data e linha impressa)."
+                    )
+                self._redesenhar_preview()
+
+        self._log(f"Assinatura selecionada: {destino.name}.", nivel="sucesso")
+
+    def _remover_assinatura(self) -> None:
+        """Limpa a assinatura escolhida e apaga o registro em config_evento.json."""
+        if not self._var_assinatura.get().strip():
+            return
+
+        self._var_assinatura.set("")
+        self._salvar_config_evento()
+        self._atualizar_estado_da_interface()
+        self._log("Assinatura removida dos dados do evento.")
+
+    def _aplicar_assinatura_no_modelo(self, modelo: Modelo) -> None:
+        """
+        Escreve a assinatura do Bloco C nos blocos "assinatura" do modelo.
+
+        Só os blocos cujo nome é `assinatura` são tocados: um bloco de imagem
+        com outro nome (logotipo, brasão) tem o seu próprio caminho e não pode
+        ser sobrescrito pela assinatura do coordenador.
+
+        Quando o caminho muda (arquivo novo, ou bloco que nasceu vazio), o
+        bloco é reposicionado na zona do rodapé entre a data e a linha
+        impressa: a altura da imagem mudou junto, e a posição antiga valia
+        para a proporção antiga. Caminho igual deixa a geometria intacta,
+        preservando o ajuste fino manual do operador.
+
+        Args:
+            modelo: Cópia do modelo que será usada na geração/na prévia.
+        """
+        caminho = self._var_assinatura.get().strip()
+        if not caminho or modelo.versao != 2:
+            return
+
+        bloco = modelo.blocos.get(NOME_BLOCO_ASSINATURA)
+        if bloco is not None and bloco.get("tipo") == "imagem":
+            if str(bloco.get("caminho", "")) != caminho:
+                bloco["caminho"] = caminho
+                self._posicionar_assinatura_acima_da_data(modelo, bloco)
+
+    def _y_da_linha_de_data(self, modelo: Modelo) -> float:
+        """
+        Y da linha "cidade, data" do modelo em edição.
+
+        É o y do bloco `local_data` quando existe (o operador pode ter
+        calibrado a linha em outro lugar), ou a fração padrão do preset
+        quando não existe — a mesma que `FRACAO_Y_LOCAL_DATA` descreve.
+        Em bloco "paragrafo" o topo é `retangulo[1]`; em bloco "linha" é a
+        própria chave `y`.
+
+        Args:
+            modelo: Modelo em edição (schema v2).
+
+        Returns:
+            float: Y da linha de data, em pontos.
+        """
+        bloco = modelo.blocos.get(NOME_BLOCO_LOCAL_DATA)
+        if isinstance(bloco, dict):
+            try:
+                if bloco.get("tipo") == "paragrafo":
+                    return float(bloco.get("retangulo", [0.0, 0.0, 0.0, 0.0])[1])
+                if bloco.get("tipo") == "linha":
+                    return float(bloco.get("y", modelo.altura * FRACAO_Y_LOCAL_DATA))
+            except (TypeError, ValueError):
+                pass
+        return modelo.altura * FRACAO_Y_LOCAL_DATA
+
+    def _posicionar_assinatura_acima_da_data(
+        self,
+        modelo: Modelo,
+        bloco: dict[str, Any],
+        somente_se_cobrir: bool = False,
+    ) -> bool:
+        caminho = str(bloco.get("caminho", "")).strip()
+        if not caminho:
+            return False
+
+        arquivo = Path(caminho)
+        if not arquivo.is_absolute():
+            arquivo = armazenamento.obter_pasta_dados() / arquivo
+
+        from PIL import Image  # noqa: PLC0415 - import tardio é intencional
+
+        try:
+            with Image.open(arquivo) as imagem:
+                largura_px, altura_px = imagem.size
+                if largura_px <= 0 or altura_px <= 0:
+                    return False
+                rgba = imagem.convert("RGBA")
+                a = rgba.getchannel("A")
+                caixa_tinta = a.point(lambda v: 255 if v > 30 else 0).getbbox()
+        except Exception:  # noqa: BLE001
+            return False
+
+        if caixa_tinta is None:
+            return False
+        t0, v0, t1, v1 = caixa_tinta
+
+        altura_pagina = float(modelo.altura)
+        pe_alvo = altura_pagina * FRACAO_Y_PE_ASSINATURA
+
+        bloco_local = modelo.blocos.get(NOME_BLOCO_LOCAL_DATA)
+        if isinstance(bloco_local, dict) and bloco_local.get("tipo") == "linha":
+            y_topo_data = float(bloco_local.get("y", 0.0))
+            tamanho_data = float(bloco_local.get("tamanho", 19.0))
+            teto = y_topo_data + tamanho_data * 1.334 + MARGEM_ABAIXO_DA_DATA
+        else:
+            teto = altura_pagina * FRACAO_Y_TETO_ASSINATURA
+
+        max_altura = pe_alvo - teto
+        if max_altura < 1.0:
+            max_altura = altura_pagina * FRACAO_ALTURA_MAX_ASSINATURA
+
+        largura = float(bloco.get("largura", LARGURA_ASSINATURA_PADRAO))
+        try:
+            y_atual = float(bloco.get("y", 0.0))
+        except (TypeError, ValueError):
+            y_atual = 0.0
+
+        fator = largura / largura_px if largura_px > 0 else 1.0
+        altura_tinta = (v1 - v0) * fator
+        topo_tinta = y_atual + v0 * fator
+        pe_tinta = y_atual + v1 * fator
+
+        fora_da_zona = (
+            topo_tinta < teto - 0.5
+            or pe_tinta > pe_alvo + 0.5
+            or altura_tinta > max_altura + 0.5
+        )
+        if somente_se_cobrir and not fora_da_zona:
+            return False
+
+        largura_nova = largura
+        if altura_tinta > max_altura:
+            if altura_tinta > 0:
+                largura_nova = largura * max_altura / altura_tinta
+            else:
+                largura_nova = largura
+
+        largura_nova = max(1.0, largura_nova)
+        y_novo = pe_alvo - v1 * (largura_nova / largura_px) if largura_px > 0 else y_atual
+        if y_novo < 0.0:
+            y_novo = 0.0
+
+        bloco["largura"] = round(largura_nova, 1)
+        bloco["y"] = round(y_novo, 1)
+
+        controles = self._controles_campos.get(NOME_BLOCO_ASSINATURA)
+        if controles is not None:
+            if "y" in controles:
+                controles["y"].set(f"{bloco['y']:.1f}")
+            if "largura" in controles:
+                controles["largura"].set(f"{bloco['largura']:.1f}")
+        return True
+
+    def _reparar_assinatura_que_cobre_data(self, modelo: Modelo) -> None:
+        """
+        Corrige, em memória, uma assinatura que não cabe na zona do rodapé.
+        Reposiciona SOMENTE se a tinta sair da zona [teto, pé] ou ultrapassar
+        a altura máxima. Se já estiver dentro, NÃO mexe (preserva ajuste manual).
+        A assinatura NUNCA pode ser movida para acima do teto.
+        """
+        if modelo.versao != 2:
+            return
+        bloco = modelo.blocos.get(NOME_BLOCO_ASSINATURA)
+        if not isinstance(bloco, dict) or bloco.get("tipo") != "imagem":
+            return
+        if self._posicionar_assinatura_acima_da_data(modelo, bloco, somente_se_cobrir=True):
+            self._log(
+                "Assinatura reposicionada: a tinta saiu da zona do rodapé "
+                "(entre o texto da data e a linha impressa)."
+            )
+
+    # ------------------------------------------------------------------
     # Persistência: Bloco C — Dados do evento
     # ------------------------------------------------------------------
     def _salvar_config_evento(self) -> None:
         """
-        Grava os valores do Bloco C em ``config_evento.json`` na raiz do
-        projeto.
+        Grava os valores do Bloco C em ``config_evento.json``, na pasta de
+        dados do usuário.
 
         AVISO DE PRIVACIDADE: o arquivo contém o nome do coordenador
         (dado pessoal básico). Ele é local e nunca enviado a lugar algum;
@@ -1715,9 +3095,11 @@ class Aplicacao(tk.Tk):
             "data_emissao":       self._var_data_emissao.get(),
             "coordenador":        self._var_coordenador.get(),
             "cargo_coordenador":  self._var_cargo_coordenador.get(),
+            "assinatura":         self._var_assinatura.get(),
         }
+        caminho = armazenamento.obter_caminho_config_evento()
         try:
-            ARQUIVO_CONFIG_EVENTO.write_text(
+            caminho.write_text(
                 json.dumps(dados_json, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
@@ -1728,15 +3110,23 @@ class Aplicacao(tk.Tk):
         """
         Restaura os valores do Bloco C a partir de ``config_evento.json``.
 
+        Na primeira execução depois da mudança para a pasta de dados, o
+        arquivo que ficou na raiz do projeto é importado automaticamente, para
+        que a migração não apague um cadastro já preenchido.
+
         Erros de I/O ou JSON corrompido são ignorados silenciosamente e
         registrados em stderr, para não impedir a abertura da janela.
         """
-        if not ARQUIVO_CONFIG_EVENTO.is_file():
+        try:
+            armazenamento.importar_config_evento_do_projeto()
+        except OSError as err:
+            print(f"[gui] Não foi possível importar config_evento.json: {err}", file=sys.stderr)
+
+        caminho = armazenamento.obter_caminho_config_evento()
+        if not caminho.is_file():
             return
         try:
-            dados_json = json.loads(
-                ARQUIVO_CONFIG_EVENTO.read_text(encoding="utf-8")
-            )
+            dados_json = json.loads(caminho.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as err:
             print(
                 f"[gui] config_evento.json ignorado (arquivo corrompido): {err}",
@@ -1753,6 +3143,7 @@ class Aplicacao(tk.Tk):
             "data_emissao":      self._var_data_emissao,
             "coordenador":       self._var_coordenador,
             "cargo_coordenador": self._var_cargo_coordenador,
+            "assinatura":        self._var_assinatura,
         }
         for chave, var in mapa.items():
             valor = dados_json.get(chave)
@@ -1768,10 +3159,393 @@ class Aplicacao(tk.Tk):
             return
         self._carregar_modelo_para_edicao(self._var_modelo_edicao.get())
 
+    def _modelo_v2_em_edicao(self) -> Modelo | None:
+        """
+        Devolve o modelo em edição quando ele usa o schema v2 (blocos).
+
+        Os botões de adicionar/remover bloco e o preset de rodapé só fazem
+        sentido no schema v2: em v1 a renderização é feita por campos
+        posicionais, e não existe um conjunto de blocos para gerenciar. Centralizar
+        a verificação aqui evita repetir a mesma mensagem de aviso em cada ação.
+
+        Returns:
+            Modelo | None: O modelo em edição, ou None quando não há modelo ou
+            ele é v1 (neste caso o aviso já foi exibido).
+        """
+        modelo = self._modelo_em_edicao
+        if modelo is None:
+            messagebox.showwarning(
+                "Editar template", "Escolha um modelo primeiro.", parent=self
+            )
+            return None
+
+        if modelo.versao != 2:
+            messagebox.showwarning(
+                "Editar template",
+                f"O modelo '{modelo.nome}' usa o schema v1 (campos posicionais).\n\n"
+                "Adicionar, remover blocos e o preset de rodapé só existem no "
+                "schema v2.",
+                parent=self,
+            )
+            return None
+
+        return modelo
+
+    def _adicionar_bloco(self) -> None:
+        """
+        Cria um bloco novo no modelo em edição, com valores neutros.
+
+        O bloco nasce no meio da página e com um texto de exemplo, para que
+        apareça logo na prévia. O operador ajusta o conteúdo, o tipo e a
+        posição pelos controles; nada é gravado no JSON até "Salvar no JSON".
+        """
+        modelo = self._modelo_v2_em_edicao()
+        if modelo is None:
+            return
+
+        nome = simpledialog.askstring(
+            "Adicionar bloco",
+            "Nome do novo bloco:\n\n"
+            "Use apenas minúsculas, dígitos e underscore.\n"
+            "Exemplos: corpo, local_data, assinatura",
+            initialvalue="",
+            parent=self,
+        )
+        if nome is None:
+            return  # cancelado
+
+        nome = nome.strip()
+        if not REGEX_NOME_BLOCO.match(nome):
+            messagebox.showerror(
+                "Nome inválido",
+                f"'{nome}' não é um nome de bloco válido.\n\n"
+                "A regra é: começa por letra minúscula e só usa letras "
+                "minúsculas, dígitos e underscore.",
+                parent=self,
+            )
+            return
+
+        if nome in modelo.blocos:
+            messagebox.showwarning(
+                "Bloco já existe",
+                f"O modelo já tem um bloco chamado '{nome}'.\n\n"
+                "Escolha outro nome.",
+                parent=self,
+            )
+            return
+
+        tipo = simpledialog.askstring(
+            "Adicionar bloco",
+            f"Tipo do bloco '{nome}':\n\n"
+            "  1 - linha      (uma ou mais linhas com âncora)\n"
+            "  2 - paragrafo  (texto corrido com quebra automática)\n"
+            "  3 - imagem     (assinatura ou logotipo)\n\n"
+            "Digite 1, 2, 3, linha, paragrafo ou imagem:",
+            initialvalue="1",
+            parent=self,
+        )
+        if tipo is None:
+            return  # cancelado
+
+        tipo = tipo.strip().lower()
+        if tipo in ("1", "linha"):
+            tipo = "linha"
+        elif tipo in ("2", "paragrafo"):
+            tipo = "paragrafo"
+        elif tipo in ("3", "imagem"):
+            tipo = "imagem"
+        else:
+            messagebox.showerror(
+                "Tipo inválido",
+                f"'{tipo}' não é um tipo válido.\n\n"
+                "Use '1'/'linha', '2'/'paragrafo' ou '3'/'imagem'.",
+                parent=self,
+            )
+            return
+
+        modelo.blocos[nome] = self._bloco_neutro(tipo, modelo.largura, modelo.altura)
+
+        self._montar_controles_campos(modelo)
+        self._redesenhar_preview()
+        self._log(f"Bloco '{nome}' ({tipo}) adicionado ao modelo '{modelo.nome}'.")
+
+    @staticmethod
+    def _bloco_neutro(tipo: str, largura: float, altura: float) -> dict[str, Any]:
+        """
+        Monta um bloco v2 novo, com valores neutros e centralizados.
+
+        Serve tanto para "Adicionar bloco" quanto para o preset de rodapé, que
+        só muda texto, tamanho e posição. Os valores de fonte e cor são os
+        neutros do projeto (os mesmos de `templates.criar_config_padrao`):
+        quem quiser o texto novo com a cara do template apaga essas duas
+        chaves do JSON e deixa o gerador herdar o estilo do PDF original.
+
+        Args:
+            tipo: `"linha"`, `"paragrafo"` ou `"imagem"`.
+            largura: Largura da página do modelo, em pontos.
+            altura: Altura da página do modelo, em pontos.
+
+        Returns:
+            dict[str, Any]: Dicionário do bloco, no schema v2.
+        """
+        if tipo == "imagem":
+            return {
+                "tipo": "imagem",
+                "caminho": "",
+                "x": largura / 2,
+                "y": altura * FRACAO_Y_ASSINATURA,
+                "largura": LARGURA_ASSINATURA_PADRAO,
+                "ancora": "center",
+                "opacidade": 1.0,
+            }
+
+        if tipo == "linha":
+            return {
+                "tipo": "linha",
+                "x": largura / 2,
+                "y": altura * 0.5,
+                "ancora": "center",
+                "texto": "{nome}",
+                "fonte": FONTE_RODAPE_PADRAO,
+                "tamanho": TAMANHO_RODAPE_PADRAO,
+                "cor": "#000000",
+            }
+
+        return {
+            "tipo": "paragrafo",
+            "retangulo": [largura * 0.10, altura * 0.40, largura * 0.90, altura * 0.60],
+            "texto": "Texto do bloco {nome}",
+            "fonte": FONTE_RODAPE_PADRAO,
+            "tamanho": TAMANHO_RODAPE_PADRAO,
+            "cor": "#000000",
+            "alinhamento": "center",
+            "espacamento_linhas": 1.3,
+        }
+
+    def _remover_bloco(self) -> None:
+        """
+        Remove um bloco do modelo em edição, depois de confirmar.
+
+        Não grava nada no JSON: quem decide é o botão "Salvar no JSON", e assim
+        dá para voltar atrás com "Recarregar do JSON". Um modelo sem nenhum
+        bloco é recusado — sem nenhum bloco não há nada para renderizar, e a
+        prévia sairia em branco sem deixar claro que houve um engano.
+        """
+        modelo = self._modelo_v2_em_edicao()
+        if modelo is None:
+            return
+
+        if len(modelo.blocos) <= 1:
+            messagebox.showwarning(
+                "Remover bloco",
+                f"O modelo '{modelo.nome}' tem um único bloco.\n\n"
+                "Não é possível ficar sem nenhum: um modelo sem blocos gera um "
+                "certificado em branco.",
+                parent=self,
+            )
+            return
+
+        nome = simpledialog.askstring(
+            "Remover bloco",
+            "Nome do bloco a remover:\n\n"
+            f"Blocos atuais: {', '.join(modelo.blocos)}",
+            initialvalue="",
+            parent=self,
+        )
+        if nome is None:
+            return  # cancelado
+
+        nome = nome.strip()
+        if nome not in modelo.blocos:
+            messagebox.showwarning(
+                "Bloco não encontrado",
+                f"Não existe um bloco chamado '{nome}'.\n\n"
+                f"Blocos atuais: {', '.join(modelo.blocos)}",
+                parent=self,
+            )
+            return
+
+        if not messagebox.askyesno(
+            "Remover bloco",
+            f"Remover o bloco '{nome}' do modelo '{modelo.nome}'?\n\n"
+            "O JSON em disco não muda até você clicar em 'Salvar no JSON'.",
+            parent=self,
+        ):
+            return
+
+        del modelo.blocos[nome]
+
+        self._montar_controles_campos(modelo)
+        self._redesenhar_preview()
+        self._log(f"Bloco '{nome}' removido do modelo '{modelo.nome}'.")
+
+    def _adicionar_assinatura(self) -> None:
+        """
+        Cria (ou reposiciona) o bloco de imagem da assinatura no modelo.
+
+        Atalho do preset de rodapé: monta somente o bloco `"assinatura"`, com
+        a largura padrão e o pé da tinta ancorado logo acima da linha de
+        data (quando já há assinatura escolhida; sem arquivo, o posicionamento
+        automático acontece na hora em que a assinatura for escolhida).
+        Quando o Bloco C já tem uma assinatura escolhida, o caminho dela vem
+        junto — e, se ainda não houver nenhuma, o diálogo de escolha é aberto
+        em seguida, porque um bloco de imagem sem arquivo não imprime nada.
+
+        Os blocos existentes com o mesmo nome são substituídos apenas depois
+        de confirmação: um rodapé já calibrado não pode sumir sem aviso.
+        """
+        modelo = self._modelo_v2_em_edicao()
+        if modelo is None:
+            return
+
+        existente = modelo.blocos.get(NOME_BLOCO_ASSINATURA)
+        if existente is not None and existente.get("tipo") != "imagem":
+            messagebox.showwarning(
+                "Nome já usado",
+                f"O modelo '{modelo.nome}' já tem um bloco chamado "
+                f"'{NOME_BLOCO_ASSINATURA}' que não é do tipo imagem.\n\n"
+                "Renomeie ou remova esse bloco antes de adicionar a assinatura.",
+                parent=self,
+            )
+            return
+
+        if existente is not None and not messagebox.askyesno(
+            "Assinatura já existe",
+            f"O modelo '{modelo.nome}' já tem o bloco '{NOME_BLOCO_ASSINATURA}'.\n\n"
+            "Recriá-lo zera a posição e a largura atuais (o arquivo da "
+            "assinatura escolhido é mantido).\n\nDeseja continuar?",
+            parent=self,
+        ):
+            return
+
+        bloco = self._bloco_neutro("imagem", modelo.largura, modelo.altura)
+        caminho = self._var_assinatura.get().strip()
+        if caminho:
+            bloco["caminho"] = caminho
+        self._posicionar_assinatura_acima_da_data(modelo, bloco)
+
+        modelo.blocos[NOME_BLOCO_ASSINATURA] = bloco
+
+        self._montar_controles_campos(modelo)
+        self._redesenhar_preview()
+        self._log(f"Bloco '{NOME_BLOCO_ASSINATURA}' (imagem) adicionado ao modelo '{modelo.nome}'.")
+
+        if not caminho:
+            # Sem arquivo não há o que desenhar: aproveita para perguntar.
+            self._escolher_assinatura()
+
+    def _aplicar_preset_rodape(self) -> None:
+        """
+        Cria (ou substitui) os blocos do rodapé de assinatura.
+
+        Rodapé de certificado é um conjunto só: a linha "cidade, data", a
+        IMAGEM da assinatura e a linha de nome/cargo do coordenador. Escrever
+        os três à mão — nome, âncora, texto, posição — é repetitivo e propenso
+        a erro, então o preset monta os três de uma vez, centralizados e nas
+        posições relativas.
+
+        As posições das linhas são frações da altura da página: servem de
+        ponto de partida para qualquer tamanho, e o operador ajusta o Y
+        fino pelos controles. A imagem da assinatura não fica numa fração
+        fixa — com o arquivo conhecido, o pé da tinta é ancorado logo
+        acima da linha "cidade, data" recém-criada, para a assinatura
+        nunca descer por cima do número da data.
+
+        A COR das linhas é de propósito deixada de fora do dicionário: sem
+        `cor` declarada, o gerador lê a cor do span do PDF original naquela
+        região e escreve o texto novo na mesma cor do rodapé impresso. Fixar
+        `#000000` aqui faria o rodapé sair preto num certificado roxo. Já o
+        TAMANHO é declarado, porque tamanho — ao contrário de fonte e cor —
+        não é herdado. A imagem não herda nada: ela é inserida como está.
+
+        O arquivo da assinatura vem do Bloco C quando já houver um escolhido;
+        caso contrário o bloco nasce sem caminho e a prévia deixa de desenhá-lo
+        (o gerador avisa em stderr e não falha o lote).
+
+        Os blocos existentes com esses nomes são substituídos, e não mesclados:
+        um preset precisa dar um resultado previsível, senão a segunda aplicação
+        acumularia sobre a primeira.
+        """
+        modelo = self._modelo_v2_em_edicao()
+        if modelo is None:
+            return
+
+        nomes_preset = (
+            NOME_BLOCO_ASSINATURA,
+            NOME_BLOCO_LOCAL_DATA,
+            NOME_BLOCO_COORDENADOR,
+        )
+        substitui = [
+            nome
+            for nome in nomes_preset
+            if nome in modelo.blocos
+        ]
+        aviso = (
+            "Isto cria (ou substitui) os blocos "
+            f"'{NOME_BLOCO_ASSINATURA}', '{NOME_BLOCO_LOCAL_DATA}' e "
+            f"'{NOME_BLOCO_COORDENADOR}' no modelo '{modelo.nome}'."
+        )
+        if substitui:
+            aviso += f"\n\nJá existem e serão substituídos: {', '.join(substitui)}."
+        aviso += (
+            "\n\nA cor das linhas é herdada do PDF original; o tamanho é "
+            f"{TAMANHO_RODAPE_PADRAO:g} pt e pode ser ajustado aqui mesmo."
+        )
+        if not self._var_assinatura.get().strip():
+            aviso += (
+                "\n\nAinda não há assinatura escolhida no bloco 3: o bloco de "
+                "imagem entra vazio e você escolhe a imagem pelo botão "
+                "'Escolher imagem...'."
+            )
+        aviso += "\n\nO JSON em disco não muda até você clicar em 'Salvar no JSON'."
+
+        if not messagebox.askyesno("Preset: rodapé de assinatura", aviso, parent=self):
+            return
+
+        largura, altura = modelo.largura, modelo.altura
+
+        def linha_rodape(y: float, texto: str) -> dict[str, Any]:
+            """Monta uma linha de rodapé centralizada, sem cor declarada."""
+            bloco = self._bloco_neutro("linha", largura, altura)
+            bloco["y"] = y
+            bloco["texto"] = texto
+            # A cor do rodapé vem do PDF; só o gerador decide onde lê-la.
+            bloco.pop("cor", None)
+            return bloco
+
+        # Assinatura: imagem centralizada, acima da linha do coordenador.
+        bloco_assinatura = self._bloco_neutro("imagem", largura, altura)
+        anterior = modelo.blocos.get(NOME_BLOCO_ASSINATURA)
+        if isinstance(anterior, dict) and anterior.get("tipo") == "imagem":
+            # Um caminho já calibrado não é perdido pelo preset.
+            bloco_assinatura["caminho"] = str(anterior.get("caminho", ""))
+        if not bloco_assinatura["caminho"]:
+            bloco_assinatura["caminho"] = self._var_assinatura.get().strip()
+
+        modelo.blocos[NOME_BLOCO_ASSINATURA] = bloco_assinatura
+        modelo.blocos[NOME_BLOCO_LOCAL_DATA] = linha_rodape(
+            altura * FRACAO_Y_LOCAL_DATA, "{cidade}, {data_emissao}"
+        )
+        modelo.blocos[NOME_BLOCO_COORDENADOR] = linha_rodape(
+            altura * FRACAO_Y_COORDENADOR, "{coordenador}\n{cargo_coordenador}"
+        )
+        # Chamado depois das linhas para que a ancoragem leia o local_data
+        # recém-criado; sem arquivo o bloco mantém o y de partida e o
+        # posicionamento acontece quando a assinatura for escolhida.
+        self._posicionar_assinatura_acima_da_data(modelo, bloco_assinatura)
+
+        self._montar_controles_campos(modelo)
+        self._redesenhar_preview()
+        self._log(f"Preset de rodapé aplicado ao modelo '{modelo.nome}'.")
+
     def aplicar_alteracoes(self) -> bool:
         """
         Escreve os valores dos controles de edição em `modelo.campos` (v1)
         ou `modelo.blocos` (v2).
+
+        Em v2 a máscara entra ou sai do bloco conforme a Checkbutton: marcada
+        grava `bloco["mascara"]`, desmarcada remove a chave (ver
+        `_aplicar_mascara`).
 
         A prévia é redesenhada em seguida, para que o efeito da alteração
         fique visível imediatamente.
@@ -1793,6 +3567,7 @@ class Aplicacao(tk.Tk):
                         continue
                     tipo = bloco.get("tipo", "linha")
                     if tipo == "paragrafo":
+                        bloco["texto"] = controles["texto"].get("1.0", "end-1c").rstrip("\n")
                         bloco["retangulo"] = [
                             _ler_numero(controles["x0"], f"{nome} — X0"),
                             _ler_numero(controles["y0"], f"{nome} — Y0"),
@@ -1805,12 +3580,25 @@ class Aplicacao(tk.Tk):
                         bloco["espacamento_linhas"] = _ler_numero(
                             controles["espacamento_linhas"], f"{nome} — Espaçamento"
                         )
+                        self._aplicar_mascara(nome, controles, bloco, "paragrafo")
+                    elif tipo == "imagem":
+                        # O caminho não vem dos controles: ele só muda pelo
+                        # botão "Escolher imagem...", que já grava no bloco.
+                        bloco["x"]         = _ler_numero(controles["x"], f"{nome} — X")
+                        bloco["y"]         = _ler_numero(controles["y"], f"{nome} — Y")
+                        bloco["largura"]   = _ler_numero(controles["largura"], f"{nome} — Largura")
+                        bloco["ancora"]    = controles["ancora"].get()
+                        bloco["opacidade"] = _ler_numero(
+                            controles["opacidade"], f"{nome} — Opacidade"
+                        )
                     else:  # "linha"
+                        bloco["texto"]  = controles["texto"].get("1.0", "end-1c").rstrip("\n")
                         bloco["x"]      = _ler_numero(controles["x"], f"{nome} — X")
                         bloco["y"]      = _ler_numero(controles["y"], f"{nome} — Y")
                         bloco["tamanho"]= _ler_numero(controles["tamanho"], f"{nome} — Tamanho")
                         bloco["ancora"] = controles["ancora"].get()
                         bloco["cor"]    = controles["cor"].get()
+                        self._aplicar_mascara(nome, controles, bloco, "linha")
             else:
                 for nome, controles in self._controles_campos.items():
                     campo = modelo.campos.get(nome)
@@ -1826,6 +3614,9 @@ class Aplicacao(tk.Tk):
             return False
 
         self._log(f"Alterações aplicadas ao modelo '{modelo.nome}'.")
+        # Aplicar não grava no JSON: os blocos mudaram de ●/✓ para ●, exceto
+        # os que continuam iguais à referência salva.
+        self._atualizar_indicadores()
         self._redesenhar_preview()
         return True
 
@@ -1849,7 +3640,12 @@ class Aplicacao(tk.Tk):
             )
             return
 
-        self._log(f"Configuração salva em {caminho}")
+        # A referência dos indicadores passa a ser o arquivo gravado: os blocos
+        # recém-salvos viram ✓, e o próximo ajuste volta a marcar ●.
+        self._atualizar_referencia_blocos()
+        self._atualizar_indicadores()
+
+        self._log(f"Configuração salva em {caminho}", nivel="sucesso")
         messagebox.showinfo(
             "Configuração salva",
             f"As posições dos campos foram gravadas em:\n\n{caminho}\n\n"
@@ -1898,10 +3694,15 @@ class Aplicacao(tk.Tk):
         Detecta a versão do schema:
             - v1 (`modelo.versao != 2`): campos posicionais com X, Y, Tamanho,
               Âncora e Cor (comportamento original).
-            - v2 (`modelo.versao == 2`): itera `modelo.blocos`;
+            - v2 (`modelo.versao == 2`): coloca a ajuda de máscara no topo da
+              área e itera `modelo.blocos`;
                 * tipo "paragrafo": exibe Retângulo (4 Spinboxes x0/y0/x1/y1),
-                  Tamanho, Cor, Alinhamento e Espaçamento de linhas;
-                * tipo "linha": exibe os mesmos controles do v1.
+                  Tamanho, Cor, Alinhamento, Espaçamento de linhas e o
+                  controle opcional de máscara;
+                * tipo "linha": exibe os mesmos controles do v1, mais o
+                  controle opcional de máscara;
+                * tipo "imagem": exibe X, Y, Largura, Âncora, Opacidade e o
+                  botão "Escolher imagem..." (sem campo de texto).
               Ao encontrar pelo menos um bloco "paragrafo", mostra o botão
               "Detectar parágrafo automaticamente".
 
@@ -1912,14 +3713,144 @@ class Aplicacao(tk.Tk):
             filho.destroy()
 
         self._controles_campos.clear()
-        # Esconde o botão de detecção; será exibido se houver bloco paragrafo.
+        # Os rótulos dos blocos antigos morreram com os quadros: manter as
+        # referências faria `_atualizar_indicadores` escrever em widgets
+        # destruídos (TclError em "bad window path name").
+        self._indicadores.clear()
+        self._quadros_blocos.clear()
+
+        # O botão de detecção é um filho da área, então o `destroy` acima já o
+        # derrubou. A referência guardada na instância precisa ir junto: um
+        # widget destruído não pode ser reempacotado (o Tcl levanta "bad window
+        # path name"), e esta área é remontada toda vez que um bloco é
+        # adicionado ou removido.
         if hasattr(self, "_botao_detectar_paragrafo"):
-            self._botao_detectar_paragrafo.pack_forget()
+            del self._botao_detectar_paragrafo
 
         if modelo.versao == 2:
+            # Ajuda no TOPO da área: é a primeira coisa lida antes de mexer
+            # nos Spinboxes, e faz sentido só para v2 — o schema v1 não tem
+            # máscara (nem bloco de imagem), então o texto apontaria para uma
+            # opção que não existe.
+            ttk.Label(
+                self._area_campos,
+                text=TEXTO_AJUDA_MASCARA,
+                style="Ajuda.TLabel",
+                wraplength=620,
+                justify="left",
+            ).pack(fill="x", pady=(0, 8))
             self._montar_controles_v2(modelo)
         else:
             self._montar_controles_v1(modelo)
+
+    def _criar_indicador_bloco(
+        self, quadro: ttk.LabelFrame, nome: str, tipo: str
+    ) -> None:
+        """
+        Cria o rótulo de status (○ ● ✓ !) de um bloco da aba de edição.
+
+        O ícone fica na linha do rótulo do bloco, na última coluna, e é a
+        resposta imediata a "esse bloco já está no JSON?": o operador ajusta
+        dez Spinboxes por bloco, e sem o indicador não há como saber entre o
+        que foi salvo e o que só foi mexido na tela.
+
+        Args:
+            quadro: `LabelFrame` do bloco.
+            nome: Chave do bloco em `modelo.blocos`.
+            tipo: Tipo do bloco, para escolher a coluna livre do ícone.
+        """
+        # O bloco de imagem ocupa a coluna 4 com o botão "Escolher imagem...";
+        # os de texto a usam, mais abaixo, com a entrada de cor.
+        coluna = 5 if tipo == "imagem" else 4
+
+        rotulo = ttk.Label(quadro, text="", width=2, anchor="e")
+        rotulo.grid(row=0, column=coluna, sticky="e", padx=(6, 0))
+        _criar_tooltip(
+            rotulo,
+            "Status do bloco:\n"
+            f"{ICONE_VAZIO} vazio — sem conteúdo\n"
+            f"{ICONE_ALTERADO} alterado — ainda não salvo no JSON\n"
+            f"{ICONE_SALVO} salvo — igual ao JSON do modelo\n"
+            f"{ICONE_PROBLEMA} problema — arquivo da imagem não encontrado",
+        )
+
+        self._indicadores[nome] = rotulo
+        self._atualizar_indicador(nome)
+
+    def _atualizar_indicador(self, nome: str) -> None:
+        """
+        Recalcula e escreve o ícone de status de um bloco.
+
+        Args:
+            nome: Chave do bloco em `modelo.blocos`.
+        """
+        rotulo = self._indicadores.get(nome)
+        modelo = self._modelo_em_edicao
+        if rotulo is None or modelo is None or modelo.versao != 2:
+            return
+        if not str(rotulo.winfo_exists()):
+            return
+
+        bloco = modelo.blocos.get(nome)
+        if bloco is None:
+            rotulo.configure(text="")
+            return
+        rotulo.configure(text=self._status_do_bloco(nome, bloco))
+
+    def _status_do_bloco(self, nome: str, bloco: dict[str, Any]) -> str:
+        """
+        Classifica o bloco em um dos quatro status de interface.
+
+        Regras, em ordem de precedência:
+
+            1. Sem conteúdo (texto em branco, ou imagem sem arquivo) → ○.
+            2. Imagem apontando para arquivo inexistente → ! (o gerador só
+               avisa em stderr e pula o bloco; aqui o aviso é visível antes).
+            3. Igual ao que está gravado no JSON → ✓.
+            4. Em qualquer outro caso → ●.
+
+        Args:
+            nome: Chave do bloco, usada para comparar com a referência salva.
+            bloco: Dicionário do bloco.
+
+        Returns:
+            str: Um dos ícones `ICONE_*`.
+        """
+        tipo = bloco.get("tipo", "linha")
+
+        if tipo == "imagem":
+            caminho = str(bloco.get("caminho", "")).strip()
+            if not caminho:
+                return ICONE_VAZIO
+            if not Path(os.path.expandvars(caminho)).expanduser().exists():
+                return ICONE_PROBLEMA
+        elif not str(bloco.get("texto", "")).strip():
+            return ICONE_VAZIO
+
+        if self._referencia_blocos.get(nome) == _serializar_bloco(bloco):
+            return ICONE_SALVO
+        return ICONE_ALTERADO
+
+    def _atualizar_indicadores(self) -> None:
+        """Recalcula o ícone de todos os blocos com rótulo na tela."""
+        for nome in list(self._indicadores):
+            self._atualizar_indicador(nome)
+
+    def _atualizar_referencia_blocos(self) -> None:
+        """
+        Regrava a referência dos indicadores a partir do modelo em edição.
+
+        Chamada quando o JSON em disco passa a ser a fonte da verdade: ao
+        carregar o modelo e ao salvar. Depois dissa, blocos iguais a esta
+        referência aparecem como ✓ salvo.
+        """
+        modelo = self._modelo_em_edicao
+        if modelo is None or modelo.versao != 2:
+            self._referencia_blocos = {}
+            return
+        self._referencia_blocos = {
+            nome: _serializar_bloco(bloco) for nome, bloco in modelo.blocos.items()
+        }
 
     def _montar_controles_v1(self, modelo: Modelo) -> None:
         """
@@ -1999,13 +3930,424 @@ class Aplicacao(tk.Tk):
             }
             self._pintar_botao_cor(botao_cor, cor)
 
+    @staticmethod
+    def _criar_campo_texto_bloco(
+        quadro: ttk.LabelFrame,
+        bloco: dict[str, Any],
+        tipo: str,
+    ) -> tk.Text:
+        """
+        Monta o campo de texto editável de um bloco v2.
+
+        O `texto` do bloco é o que realmente sai impresso no certificado: é
+        dele que o gerador troca os placeholders (`{nome}`, `{palestra}`, ...).
+        Sem um campo para ele na interface, o texto ficava preso ao que veio de
+        `criar_config_padrao()` e qualquer ajuste exigia editar o JSON à mão.
+
+        O campo é um `tk.Text` (e não um `ttk.Entry`) porque o texto de um bloco
+        pode ser longo e quebrado em várias linhas — inclusive com `\n`, como no
+        rodapé de assinatura.
+
+        Args:
+            quadro: `LabelFrame` do bloco, onde o campo é encaixado.
+            bloco: Dicionário do bloco; o valor inicial vem de `bloco["texto"]`.
+            tipo: `"paragrafo"` ou `"linha"`, usado para escolher a altura.
+
+        Returns:
+            tk.Text: O widget criado, já preenchido e pronto para leitura.
+        """
+        altura = ALTURA_TEXTO_PARAGRAFO if tipo == "paragrafo" else ALTURA_TEXTO_LINHA
+
+        ttk.Label(
+            quadro,
+            text="Texto (use {nome}, {palestra} etc.):",
+            style="CampoRotulo.TLabel",
+        ).grid(row=0, column=0, columnspan=4, sticky="w")
+
+        # `width=1` impede que o tamanho natural do `Text` (uns 80 caracteres)
+        # force a largura do LabelFrame; com ele, o campo ocupa exatamente a
+        # coluna disponível, que é o que se quer de um texto longo.
+        texto = tk.Text(
+            quadro,
+            height=altura,
+            width=1,
+            wrap="word",
+            font=("Segoe UI", 9),
+        )
+        texto.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(2, 0))
+
+        rolagem = ttk.Scrollbar(quadro, orient="vertical", command=texto.yview)
+        rolagem.grid(row=1, column=4, sticky="ns", padx=(4, 0))
+        texto.configure(yscrollcommand=rolagem.set)
+
+        texto.insert("1.0", str(bloco.get("texto", "")))
+
+        return texto
+
+    @staticmethod
+    def _mascara_padrao(bloco: dict[str, Any], tipo: str) -> list[float]:
+        """
+        Calcula o retângulo de máscara usado quando o operador ainda não
+        digitou nada (ou apagou os campos).
+
+        Args:
+            bloco: Bloco em edição, já com `x`/`y`/`retangulo` atuais.
+            tipo: `"linha"` ou `"paragrafo"`.
+
+        Returns:
+            list[float]: `[x0, y0, x1, y1]` em pontos. No "linha" é uma
+            faixa horizontal em torno da âncora (x ± 150, y − 4 … y + 40);
+            no "paragrafo" é o próprio `retangulo`, que é o que o operador
+            acabou de ajustar.
+        """
+        if tipo == "paragrafo":
+            return [float(v) for v in bloco.get("retangulo", [0.0, 0.0, 100.0, 50.0])[:4]]
+
+        x = float(bloco.get("x", 0.0))
+        y = float(bloco.get("y", 0.0))
+        return [
+            x - MASCARA_LARGURA_PADRAO,
+            y - MASCARA_TOPO_PADRAO,
+            x + MASCARA_LARGURA_PADRAO,
+            y + MASCARA_BASE_PADRAO,
+        ]
+
+    def _montar_mascara_bloco(
+        self,
+        quadro: ttk.LabelFrame,
+        modelo: Modelo,
+        bloco: dict[str, Any],
+        tipo: str,
+        linha_base: int,
+    ) -> dict[str, Any]:
+        """
+        Monta o controle opcional de máscara de um bloco v2 (linha/paragrafo).
+
+        A máscara é um retângulo pintado de branco ANTES da escrita, que apaga
+        o texto impresso do template naquela região. Ela é opcional nos dois
+        tipos, então o controle é uma Checkbutton que só revela os Spinboxes
+        X0/Y0/X1/Y1 quando marcada — e desmarcada ela simplesmente remove
+        `bloco["mascara"]` (o comportamento é o de sempre).
+
+        Args:
+            quadro: `LabelFrame` do bloco, onde os controles são encaixados.
+            modelo: Modelo em edição (limites dos Spinboxes).
+            bloco: Bloco com os valores atuais (`mascara`, `x`/`y`/`retangulo`).
+            tipo: `"linha"` ou `"paragrafo"` (muda só o texto do rótulo).
+            linha_base: Primeira linha livre do `quadro`.
+
+        Returns:
+            dict[str, Any]: Controles a mesclar em `self._controles_campos`.
+        """
+        ativa = bool(bloco.get("mascara"))
+        rotulo = (
+            "Apagar texto original nesta região (máscara)"
+            if tipo == "linha"
+            else "Aplicar máscara em região diferente do retângulo"
+        )
+        variavel = tk.BooleanVar(value=ativa)
+
+        # O quadro nasce montado e é escondido com grid_remove() quando a
+        # máscara está desligada: grid_remove guarda a geometria, então
+        # grid() seguinte devolve tudo ao lugar exato.
+        quadro_mascara = ttk.Frame(quadro)
+
+        def alternar_visibilidade() -> None:
+            if variavel.get():
+                quadro_mascara.grid()
+            else:
+                quadro_mascara.grid_remove()
+
+        botao = ttk.Checkbutton(
+            quadro,
+            text=rotulo,
+            variable=variavel,
+            command=alternar_visibilidade,
+        )
+        botao.grid(row=linha_base, column=0, columnspan=5, sticky="w", pady=(8, 0))
+        _criar_tooltip(
+            botao,
+            "Pinta de branco a região indicada ANTES de escrever o texto do "
+            "bloco, apagando o que o template trazia impresso ali.\n"
+            "Desmarcado, o bloco não altera nada do fundo (comportamento "
+            "padrão).",
+        )
+
+        quadro_mascara.grid(row=linha_base + 1, column=0, columnspan=5, sticky="w", pady=(4, 0))
+        valores = [
+            float(v) for v in (bloco.get("mascara") or self._mascara_padrao(bloco, tipo))
+        ]
+
+        pares = (
+            ("X0 (esq):",  "mascara_x0", valores[0], round(modelo.largura, 1)),
+            ("Y0 (topo):", "mascara_y0", valores[1], round(modelo.altura, 1)),
+            ("X1 (dir):",  "mascara_x1", valores[2], round(modelo.largura, 1)),
+            ("Y1 (base):", "mascara_y1", valores[3], round(modelo.altura, 1)),
+        )
+        controles: dict[str, Any] = {
+            "mascara_on": botao,
+            "mascara_var": variavel,
+            "mascara_quadro": quadro_mascara,
+        }
+        for indice, (texto, chave, valor, limite) in enumerate(pares):
+            coluna = 0 if indice % 2 == 0 else 2
+            linha = indice // 2
+
+            ttk.Label(quadro_mascara, text=texto).grid(
+                row=linha, column=coluna, sticky="w", padx=(0, 4)
+            )
+            spin = ttk.Spinbox(
+                quadro_mascara, from_=0, to=limite,
+                increment=PASSO_COORDENADA, width=9,
+            )
+            spin.set(f"{valor:.1f}")
+            spin.grid(row=linha, column=coluna + 1, sticky="w", padx=(0, 10))
+            controles[chave] = spin
+
+        if not ativa:
+            quadro_mascara.grid_remove()
+
+        return controles
+
+    @staticmethod
+    def _ler_mascara(
+        nome: str,
+        controles: dict[str, Any],
+        padrao: list[float],
+    ) -> list[float] | None:
+        """
+        Lê a máscara nos controles de um bloco, para `aplicar_alteracoes()`.
+
+        Campos vazios caem no `padrao` (a faixa derivada da âncora ou o
+        próprio retângulo) em vez de gerar erro: deixar um dos quatro em
+        branco é mais fácil do que parece quando a máscara acaba de ser
+        marcada, e uma mensagem só porque um Spinbox ficou vazio atrapalharia
+        mais do que ajudaria.
+
+        Args:
+            nome: Chave do bloco, para a mensagem de erro de valor inválido.
+            controles: Dicionário de controles do bloco.
+            padrao: `[x0, y0, x1, y1]` a usar quando algum campo estiver vazio.
+
+        Returns:
+            list[float] | None: Os 4 valores quando a máscara está marcada,
+            ou None quando está desmarcada (a chave sai do bloco).
+
+        Raises:
+            ValueError: Se algum campo tiver texto não numérico.
+        """
+        if not controles["mascara_var"].get():
+            return None
+
+        chaves = ("mascara_x0", "mascara_y0", "mascara_x1", "mascara_y1")
+        rotulos = ("X0", "Y0", "X1", "Y1")
+        brutos = [str(controles[chave].get()).strip() for chave in chaves]
+
+        if any(not bruto for bruto in brutos):
+            valores = [float(valor) for valor in padrao]
+        else:
+            valores = [
+                _ler_numero(controles[chave], f"{nome} — Máscara {rotulo}")
+                for chave, rotulo in zip(chaves, rotulos)
+            ]
+
+        # A tela passa a mostrar o que de fato foi gravado: um campo vazio
+        # que virou padrão não pode continuar vazio, senão o operador edita
+        # um valor que não é o que o JSON vai conter.
+        for chave, valor in zip(chaves, valores):
+            controles[chave].set(f"{valor:.1f}")
+
+        return valores
+
+    def _aplicar_mascara(
+        self,
+        nome: str,
+        controles: dict[str, Any],
+        bloco: dict[str, Any],
+        tipo: str,
+    ) -> None:
+        """
+        Grava (ou remove) `bloco["mascara"]` a partir dos controles.
+
+        Desmarcada, a chave é REMOVIDA do bloco — e não gravada como `None`
+        ou lista vazia: JSONs antigos simplesmente não têm o campo, e manter
+        uma chave inválida faria o gerador ignorar a máscara em silêncio,
+        devolvendo o texto duplicado sem aviso.
+
+        Args:
+            nome: Chave do bloco (mensagens de erro).
+            controles: Dicionário de controles do bloco.
+            bloco: Bloco em edição, alterado no lugar.
+            tipo: `"linha"` ou `"paragrafo"`, para o valor padrão.
+        """
+        mascara = self._ler_mascara(nome, controles, self._mascara_padrao(bloco, tipo))
+        if mascara is None:
+            bloco.pop("mascara", None)
+        else:
+            bloco["mascara"] = mascara
+
+    def _montar_controles_imagem(
+        self,
+        quadro: ttk.LabelFrame,
+        modelo: Modelo,
+        nome: str,
+        bloco: dict[str, Any],
+    ) -> None:
+        """
+        Monta os controles de um bloco v2 do tipo "imagem".
+
+        Não há campo de texto nem seletor de cor: uma imagem não tem conteúdo
+        digitável nem tipografia. O que existe é a geometria (X, Y, Largura,
+        Âncora), a transparência e o arquivo, que só muda pelo botão
+        "Escolher imagem..." — porque arrastar um caminho digitado a mão é a
+        forma mais fácil de apontar para o lugar errado.
+
+        Args:
+            quadro: `LabelFrame` do bloco, onde os controles são encaixados.
+            modelo: Modelo em edição (usado para os limites dos Spinboxes).
+            nome: Chave do bloco em `modelo.blocos`.
+            bloco: Dicionário do bloco, com os valores atuais.
+        """
+        caminho = str(bloco.get("caminho", ""))
+
+        ttk.Label(quadro, text="Imagem:", style="CampoRotulo.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        rotulo_caminho = ttk.Label(
+            quadro,
+            text=caminho or "(nenhuma imagem escolhida)",
+            style="Secundario.TLabel",
+        )
+        rotulo_caminho.grid(row=0, column=1, columnspan=3, sticky="w", padx=(6, 0))
+
+        ttk.Button(
+            quadro,
+            text="Escolher imagem...",
+            command=lambda n=nome: self._escolher_imagem_bloco(n),
+        ).grid(row=0, column=4, sticky="e")
+
+        # Linha 1: X e Y (Y é o TOPO da imagem, como no bloco de texto).
+        ttk.Label(quadro, text="X:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        sp_x = ttk.Spinbox(
+            quadro, from_=0, to=round(modelo.largura, 1),
+            increment=PASSO_COORDENADA, width=9,
+        )
+        sp_x.set(f"{float(bloco.get('x', 0)):.1f}")
+        sp_x.grid(row=1, column=1, sticky="ew", padx=(4, 10), pady=(8, 0))
+
+        ttk.Label(quadro, text="Y (topo):").grid(row=1, column=2, sticky="w", pady=(8, 0))
+        sp_y = ttk.Spinbox(
+            quadro, from_=0, to=round(modelo.altura, 1),
+            increment=PASSO_COORDENADA, width=9,
+        )
+        sp_y.set(f"{float(bloco.get('y', 0)):.1f}")
+        sp_y.grid(row=1, column=3, sticky="ew", padx=(4, 0), pady=(8, 0))
+
+        # Linha 2: Largura e Âncora (a altura sai da proporção do arquivo).
+        ttk.Label(quadro, text="Largura:").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        sp_largura = ttk.Spinbox(
+            quadro, from_=1.0, to=round(modelo.largura, 1),
+            increment=PASSO_COORDENADA, width=9,
+        )
+        sp_largura.set(f"{float(bloco.get('largura', LARGURA_ASSINATURA_PADRAO)):.1f}")
+        sp_largura.grid(row=2, column=1, sticky="ew", padx=(4, 10), pady=(6, 0))
+
+        ttk.Label(quadro, text="Âncora:").grid(row=2, column=2, sticky="w", pady=(6, 0))
+        combo_ancora = ttk.Combobox(quadro, values=list(ANCORAS), state="readonly", width=8)
+        combo_ancora.set(str(bloco.get("ancora", "center")))
+        combo_ancora.grid(row=2, column=3, sticky="w", padx=(4, 0), pady=(6, 0))
+
+        # Linha 3: Opacidade (1.0 = opaca, como a assinatura impressa).
+        ttk.Label(quadro, text="Opacidade:").grid(row=3, column=0, sticky="w", pady=(6, 0))
+        sp_opacidade = ttk.Spinbox(quadro, from_=0.1, to=1.0, increment=0.1, width=9)
+        sp_opacidade.set(f"{float(bloco.get('opacidade', 1.0)):.1f}")
+        sp_opacidade.grid(row=3, column=1, sticky="ew", padx=(4, 10), pady=(6, 0))
+
+        ttk.Label(
+            quadro,
+            text="A altura acompanha a proporção do arquivo.",
+            style="Secundario.TLabel",
+        ).grid(row=3, column=2, columnspan=2, sticky="w", pady=(6, 0))
+
+        self._controles_campos[nome] = {
+            "x": sp_x,
+            "y": sp_y,
+            "largura": sp_largura,
+            "ancora": combo_ancora,
+            "opacidade": sp_opacidade,
+            "rotulo_caminho": rotulo_caminho,
+        }
+
+    def _escolher_imagem_bloco(self, nome: str) -> None:
+        """
+        Escolhe o arquivo de um bloco "imagem" e atualiza a prévia.
+
+        O caminho é gravado em `bloco["caminho"]` como está (absoluto ou
+        relativo — o gerador resolve os dois) e registrado entre os recentes,
+        para o próximo diálogo já abrir na mesma pasta.
+
+        Quando o bloco é o da assinatura, o Bloco C é atualizado junto: os
+        dois apontam para a mesma imagem, e a geração usa o valor do Bloco C.
+        Um arquivo escolhido fora da pasta de assinaturas não é copiado — a
+        cópia é responsabilidade do campo do Bloco C, que existe justamente
+        para o caso do certificado do lote inteiro.
+
+        Args:
+            nome: Chave do bloco em `modelo.blocos`.
+        """
+        modelo = self._modelo_em_edicao
+        if modelo is None or modelo.versao != 2:
+            return
+
+        bloco = modelo.blocos.get(nome)
+        if bloco is None or bloco.get("tipo") != "imagem":
+            return
+
+        origem = filedialog.askopenfilename(
+            title=f"Escolher imagem do bloco '{nome}'",
+            initialdir=_pasta_do_ultimo_arquivo(TIPO_RECENTE_ASSINATURA),
+            filetypes=TIPOS_ASSINATURA,
+        )
+        if not origem:
+            return
+
+        caminho = Path(origem)
+        armazenamento.registrar_caminho_recente(TIPO_RECENTE_ASSINATURA, caminho)
+        arquivo_mudou = str(bloco.get("caminho", "")) != str(caminho)
+        bloco["caminho"] = str(caminho)
+
+        controles = self._controles_campos.get(nome)
+        if controles is not None:
+            controles["rotulo_caminho"].configure(text=str(caminho))
+
+        if nome == NOME_BLOCO_ASSINATURA:
+            self._var_assinatura.set(str(caminho))
+            self._salvar_config_evento()
+            self._atualizar_estado_da_interface()
+            if arquivo_mudou and self._posicionar_assinatura_acima_da_data(modelo, bloco):
+                self._log("Assinatura ajustada na zona do rodapé (entre data e linha impressa).")
+
+        self._atualizar_indicador(nome)
+        self._redesenhar_preview()
+        self._log(f"Imagem do bloco '{nome}': {caminho.name}.", nivel="sucesso")
+
     def _montar_controles_v2(self, modelo: Modelo) -> None:
         """
-        Constrói controles para o schema v2 (blocos paragrafo | linha).
+        Constrói controles para o schema v2 (blocos paragrafo | linha | imagem).
+
+        Todo bloco com texto ganha um campo de texto editável (o `texto`, com
+        os placeholders) acima dos controles numéricos, porque é o texto que o
+        gerador efetivamente escreve no certificado.
 
         Blocos do tipo "paragrafo" recebem controles de retângulo (x0, y0,
         x1, y1), alinhamento e espaçamento. Blocos do tipo "linha" recebem
-        os mesmos controles do schema v1.
+        os mesmos controles do schema v1. Blocos do tipo "imagem" não têm
+        texto nem fonte: eles recebem X, Y, Largura, Âncora, Opacidade e o
+        botão "Escolher imagem...".
+
+        Os dois tipos de texto ganham ainda a opção opcional de MÁSCARA
+        (ver `_montar_mascara_bloco`), que apaga o texto impresso do template
+        antes de escrever o novo.
 
         Args:
             modelo: Modelo em edição (schema v2).
@@ -2015,13 +4357,14 @@ class Aplicacao(tk.Tk):
         )
 
         # Botão "Detectar parágrafo" — aparece logo acima da lista de blocos.
+        # É criado do zero a cada remontagem da área (ver
+        # `_montar_controles_campos`, que descarta a referência antiga).
         if tem_paragrafo:
-            if not hasattr(self, "_botao_detectar_paragrafo"):
-                self._botao_detectar_paragrafo = ttk.Button(
-                    self._area_campos,
-                    text="Detectar parágrafo automaticamente",
-                    command=self._detectar_paragrafo_automaticamente,
-                )
+            self._botao_detectar_paragrafo = ttk.Button(
+                self._area_campos,
+                text="Detectar parágrafo automaticamente",
+                command=self._detectar_paragrafo_automaticamente,
+            )
             self._botao_detectar_paragrafo.pack(fill="x", pady=(0, 8))
 
         for nome, bloco in modelo.blocos.items():
@@ -2031,68 +4374,83 @@ class Aplicacao(tk.Tk):
             quadro.pack(fill="x", pady=(0, 8))
             quadro.columnconfigure(1, weight=1)
             quadro.columnconfigure(3, weight=1)
+            self._quadros_blocos[nome] = quadro
+
+            # Ícone de status na linha do rótulo, na última coluna: o bloco de
+            # imagem já usa a coluna 4 com "Escolher imagem...", e os blocos de
+            # texto usam a coluna 4 com a entrada de cor nas linhas abaixo.
+            self._criar_indicador_bloco(quadro, nome, tipo)
+
+            if tipo == "imagem":
+                self._montar_controles_imagem(quadro, modelo, nome, bloco)
+                continue
 
             cor = str(bloco.get("cor", "#212121"))
+
+            # Campo de texto na linha 1 (rótulo na linha 0). Todas as linhas
+            # numéricas abaixo começam na linha 2 por causa dele.
+            campo_texto = self._criar_campo_texto_bloco(quadro, bloco, tipo)
 
             if tipo == "paragrafo":
                 rect = bloco.get("retangulo", [0.0, 0.0, 200.0, 100.0])
 
-                # Linha 0: X0, Y0
-                ttk.Label(quadro, text="X0 (esq):").grid(row=0, column=0, sticky="w")
+                # Linha 2: X0, Y0
+                ttk.Label(quadro, text="X0 (esq):").grid(row=2, column=0, sticky="w", pady=(8,0))
                 sp_x0 = ttk.Spinbox(quadro, from_=0, to=round(modelo.largura, 1),
                                     increment=PASSO_COORDENADA, width=9)
                 sp_x0.set(f"{float(rect[0]):.1f}")
-                sp_x0.grid(row=0, column=1, sticky="ew", padx=(4, 10))
+                sp_x0.grid(row=2, column=1, sticky="ew", padx=(4, 10), pady=(8,0))
 
-                ttk.Label(quadro, text="Y0 (topo):").grid(row=0, column=2, sticky="w")
+                ttk.Label(quadro, text="Y0 (topo):").grid(row=2, column=2, sticky="w", pady=(8,0))
                 sp_y0 = ttk.Spinbox(quadro, from_=0, to=round(modelo.altura, 1),
                                     increment=PASSO_COORDENADA, width=9)
                 sp_y0.set(f"{float(rect[1]):.1f}")
-                sp_y0.grid(row=0, column=3, sticky="ew", padx=(4, 0))
+                sp_y0.grid(row=2, column=3, sticky="ew", padx=(4, 0), pady=(8,0))
 
-                # Linha 1: X1, Y1
-                ttk.Label(quadro, text="X1 (dir):").grid(row=1, column=0, sticky="w", pady=(6,0))
+                # Linha 3: X1, Y1
+                ttk.Label(quadro, text="X1 (dir):").grid(row=3, column=0, sticky="w", pady=(6,0))
                 sp_x1 = ttk.Spinbox(quadro, from_=0, to=round(modelo.largura, 1),
                                     increment=PASSO_COORDENADA, width=9)
                 sp_x1.set(f"{float(rect[2]):.1f}")
-                sp_x1.grid(row=1, column=1, sticky="ew", padx=(4, 10), pady=(6,0))
+                sp_x1.grid(row=3, column=1, sticky="ew", padx=(4, 10), pady=(6,0))
 
-                ttk.Label(quadro, text="Y1 (base):").grid(row=1, column=2, sticky="w", pady=(6,0))
+                ttk.Label(quadro, text="Y1 (base):").grid(row=3, column=2, sticky="w", pady=(6,0))
                 sp_y1 = ttk.Spinbox(quadro, from_=0, to=round(modelo.altura, 1),
                                     increment=PASSO_COORDENADA, width=9)
                 sp_y1.set(f"{float(rect[3]):.1f}")
-                sp_y1.grid(row=1, column=3, sticky="ew", padx=(4, 0), pady=(6,0))
+                sp_y1.grid(row=3, column=3, sticky="ew", padx=(4, 0), pady=(6,0))
 
-                # Linha 2: Tamanho, Cor
-                ttk.Label(quadro, text="Tamanho:").grid(row=2, column=0, sticky="w", pady=(6,0))
+                # Linha 4: Tamanho, Cor
+                ttk.Label(quadro, text="Tamanho:").grid(row=4, column=0, sticky="w", pady=(6,0))
                 sp_tam = ttk.Spinbox(quadro, from_=TAMANHO_FONTE_MINIMO,
                                      to=TAMANHO_FONTE_MAXIMO, increment=1.0, width=9)
                 sp_tam.set(f"{float(bloco.get('tamanho', 14)):.1f}")
-                sp_tam.grid(row=2, column=1, sticky="ew", padx=(4, 10), pady=(6,0))
+                sp_tam.grid(row=4, column=1, sticky="ew", padx=(4, 10), pady=(6,0))
 
-                ttk.Label(quadro, text="Cor:").grid(row=2, column=2, sticky="e",
+                ttk.Label(quadro, text="Cor:").grid(row=4, column=2, sticky="e",
                                                     padx=(0, 4), pady=(6,0))
                 botao_cor = tk.Button(quadro, width=3, relief="raised", borderwidth=2,
                                       command=lambda n=nome: self._escolher_cor(n))
-                botao_cor.grid(row=2, column=3, sticky="w", padx=(0, 6), pady=(6,0))
+                botao_cor.grid(row=4, column=3, sticky="w", padx=(0, 6), pady=(6,0))
 
                 entrada_cor = ttk.Entry(quadro, width=10)
                 entrada_cor.insert(0, cor)
-                entrada_cor.grid(row=2, column=4, sticky="ew", pady=(6,0))
+                entrada_cor.grid(row=4, column=4, sticky="ew", pady=(6,0))
 
-                # Linha 3: Alinhamento, Espaçamento
-                ttk.Label(quadro, text="Alinhamento:").grid(row=3, column=0, sticky="w", pady=(6,0))
+                # Linha 5: Alinhamento, Espaçamento
+                ttk.Label(quadro, text="Alinhamento:").grid(row=5, column=0, sticky="w", pady=(6,0))
                 combo_alinha = ttk.Combobox(quadro, values=list(ALINHAMENTOS_V2),
                                             state="readonly", width=10)
                 combo_alinha.set(bloco.get("alinhamento", "justify"))
-                combo_alinha.grid(row=3, column=1, sticky="w", padx=(4,10), pady=(6,0))
+                combo_alinha.grid(row=5, column=1, sticky="w", padx=(4,10), pady=(6,0))
 
-                ttk.Label(quadro, text="Espaç. linhas:").grid(row=3, column=2, sticky="w", pady=(6,0))
+                ttk.Label(quadro, text="Espaç. linhas:").grid(row=5, column=2, sticky="w", pady=(6,0))
                 sp_esp = ttk.Spinbox(quadro, from_=0.8, to=3.0, increment=0.1, width=9)
                 sp_esp.set(f"{float(bloco.get('espacamento_linhas', 1.2)):.1f}")
-                sp_esp.grid(row=3, column=3, sticky="ew", padx=(4,0), pady=(6,0))
+                sp_esp.grid(row=5, column=3, sticky="ew", padx=(4,0), pady=(6,0))
 
                 self._controles_campos[nome] = {
+                    "texto": campo_texto,
                     "x0": sp_x0, "y0": sp_y0, "x1": sp_x1, "y1": sp_y1,
                     "tamanho": sp_tam,
                     "cor": entrada_cor,
@@ -2100,56 +4458,71 @@ class Aplicacao(tk.Tk):
                     "espacamento_linhas": sp_esp,
                     "botao_cor": botao_cor,
                 }
+                # Máscara opcional: mesma região do retângulo por padrão,
+                # com a chave fora do bloco enquanto a caixa estiver desmarcada.
+                self._controles_campos[nome].update(
+                    self._montar_mascara_bloco(
+                        quadro, modelo, bloco, "paragrafo", linha_base=6
+                    )
+                )
                 self._pintar_botao_cor(botao_cor, cor)
 
             else:  # tipo == "linha"
-                ttk.Label(quadro, text="X:").grid(row=0, column=0, sticky="w")
+                ttk.Label(quadro, text="X:").grid(row=2, column=0, sticky="w", pady=(8,0))
                 sp_x = ttk.Spinbox(quadro, from_=0, to=round(modelo.largura, 1),
                                    increment=PASSO_COORDENADA, width=9)
                 sp_x.set(f"{float(bloco.get('x', 0)):.1f}")
-                sp_x.grid(row=0, column=1, sticky="ew", padx=(4, 10))
+                sp_x.grid(row=2, column=1, sticky="ew", padx=(4, 10), pady=(8,0))
 
-                ttk.Label(quadro, text="Y:").grid(row=0, column=2, sticky="w")
+                ttk.Label(quadro, text="Y:").grid(row=2, column=2, sticky="w", pady=(8,0))
                 sp_y = ttk.Spinbox(quadro, from_=0, to=round(modelo.altura, 1),
                                    increment=PASSO_COORDENADA, width=9)
                 sp_y.set(f"{float(bloco.get('y', 0)):.1f}")
-                sp_y.grid(row=0, column=3, sticky="ew", padx=(4, 0))
+                sp_y.grid(row=2, column=3, sticky="ew", padx=(4, 0), pady=(8,0))
 
-                ttk.Label(quadro, text="Tamanho:").grid(row=1, column=0, sticky="w", pady=(6,0))
+                ttk.Label(quadro, text="Tamanho:").grid(row=3, column=0, sticky="w", pady=(6,0))
                 sp_tam = ttk.Spinbox(quadro, from_=TAMANHO_FONTE_MINIMO,
                                      to=TAMANHO_FONTE_MAXIMO, increment=1.0, width=9)
                 sp_tam.set(f"{float(bloco.get('tamanho', 14)):.1f}")
-                sp_tam.grid(row=1, column=1, sticky="ew", padx=(4,10), pady=(6,0))
+                sp_tam.grid(row=3, column=1, sticky="ew", padx=(4,10), pady=(6,0))
 
-                ttk.Label(quadro, text="Cor:").grid(row=1, column=2, sticky="e",
+                ttk.Label(quadro, text="Cor:").grid(row=3, column=2, sticky="e",
                                                     padx=(0, 4), pady=(6,0))
                 botao_cor = tk.Button(quadro, width=3, relief="raised", borderwidth=2,
                                       command=lambda n=nome: self._escolher_cor(n))
-                botao_cor.grid(row=1, column=3, sticky="w", padx=(0,6), pady=(6,0))
+                botao_cor.grid(row=3, column=3, sticky="w", padx=(0,6), pady=(6,0))
 
                 entrada_cor = ttk.Entry(quadro, width=10)
                 entrada_cor.insert(0, cor)
-                entrada_cor.grid(row=1, column=4, sticky="ew", pady=(6,0))
+                entrada_cor.grid(row=3, column=4, sticky="ew", pady=(6,0))
 
                 entrada_ancora = ttk.Combobox(quadro, values=list(ANCORAS),
                                               state="readonly", width=8)
                 entrada_ancora.set(str(bloco.get("ancora", "center")))
-                entrada_ancora.grid(row=2, column=1, sticky="w", padx=(4,10), pady=(6,0))
-                ttk.Label(quadro, text="Âncora:").grid(row=2, column=0, sticky="w", pady=(6,0))
+                entrada_ancora.grid(row=4, column=1, sticky="w", padx=(4,10), pady=(6,0))
+                ttk.Label(quadro, text="Âncora:").grid(row=4, column=0, sticky="w", pady=(6,0))
 
                 ttk.Label(
                     quadro,
                     text=f"Fonte: {bloco.get('fonte', 'tiro')}",
                     style="Secundario.TLabel",
-                ).grid(row=2, column=2, columnspan=3, sticky="w", pady=(6,0))
+                ).grid(row=4, column=2, columnspan=3, sticky="w", pady=(6,0))
 
                 self._controles_campos[nome] = {
+                    "texto": campo_texto,
                     "x": sp_x, "y": sp_y,
                     "tamanho": sp_tam,
                     "cor": entrada_cor,
                     "ancora": entrada_ancora,
                     "botao_cor": botao_cor,
                 }
+                # Máscara opcional: por padrão, uma faixa horizontal em
+                # torno da âncora, cobrindo o placeholder impresso.
+                self._controles_campos[nome].update(
+                    self._montar_mascara_bloco(
+                        quadro, modelo, bloco, "linha", linha_base=5
+                    )
+                )
                 self._pintar_botao_cor(botao_cor, cor)
 
     def _detectar_paragrafo_automaticamente(self) -> None:
@@ -2214,10 +4587,13 @@ class Aplicacao(tk.Tk):
             f"[{rect[0]:.1f}, {rect[1]:.1f}, {rect[2]:.1f}, {rect[3]:.1f}]"
         )
 
-    @staticmethod
-    def _pedir_texto(titulo: str, rotulo: str, default: str = "") -> str | None:
+    def _pedir_texto(self, titulo: str, rotulo: str, default: str = "") -> str | None:
         """
         Abre um diálogo simplificado de entrada de texto.
+
+        É um método (e não uma função solta) só para poder passar `parent=self`:
+        sem ele o diálogo não fica preso à janela principal e pode acabar atrás
+        dela, parecendo que a aplicação travou.
 
         Args:
             titulo: Título da janela.
@@ -2227,9 +4603,9 @@ class Aplicacao(tk.Tk):
         Returns:
             str | None: Texto digitado, ou None se o usuário cancelou.
         """
-        from tkinter import simpledialog  # import tardio: só usado aqui
-
-        return simpledialog.askstring(titulo, rotulo, initialvalue=default)
+        return simpledialog.askstring(
+            titulo, rotulo, initialvalue=default, parent=self
+        )
 
     def _escolher_cor(self, nome: str) -> None:
         """
@@ -2533,7 +4909,7 @@ class Aplicacao(tk.Tk):
         except queue.Empty:
             pass
         except Exception as erro:  # noqa: BLE001 - um evento ruim não para o laço
-            self._log(f"Erro ao tratar evento: {erro}")
+            self._log(f"Erro ao tratar evento: {erro}", nivel="erro")
 
         if not self._fechar_ao_terminar and not self._destruida:
             self._iniciar_loop_eventos()
@@ -2563,6 +4939,14 @@ class Aplicacao(tk.Tk):
 
         elif tipo == "modelo_edicao_pronto":
             self._modelo_em_edicao = evento[1]
+            # A referência vem antes de montar os controles: os indicadores
+            # nascem já comparando o bloco com o JSON de onde ele veio.
+            self._atualizar_referencia_blocos()
+            # Reparo antes dos controles nascerem: um modelo salvo com a
+            # assinatura cortando a linha de data é corrigido na memória (o
+            # JSON só muda pelo "Salvar no JSON"), e o Spinbox de Y já abre
+            # com o valor corrigido.
+            self._reparar_assinatura_que_cobre_data(self._modelo_em_edicao)
             self._tamanho_preview = (0, 0)  # força o redesenho no tamanho real
             self._montar_controles_campos(evento[1])
             self._redesenhar_preview()
@@ -2614,7 +4998,9 @@ class Aplicacao(tk.Tk):
             self._ao_cancelar_geracao(evento[1])
 
         elif tipo == "log":
-            self._log(evento[1])
+            # A fila aceita ("log", mensagem) e ("log", mensagem, nivel): os
+            # produtores antigos continuam válidos sem nível explícito.
+            self._log(evento[1], evento[2] if len(evento) > 2 else "info")
 
         elif tipo == "aviso":
             messagebox.showwarning("Aviso", evento[1])
@@ -2671,13 +5057,33 @@ class Aplicacao(tk.Tk):
             if len(resultado.erros) > 10:
                 resumo += f"\n... e mais {len(resultado.erros) - 10}."
 
-        self._log(resumo.replace("\n", " "))
+        self._log(
+            resumo.replace("\n", " "),
+            nivel="aviso" if resultado.erros else "sucesso",
+        )
         self._encerrar_se_pendente()
+
+        # Atalho do último PDF: o rótulo só aparece depois do lote e abre o
+        # arquivo num clique, que é a conferência imediata pós-geração. O
+        # apito (bell) marca o fim do lote para quem estava em outra aba —
+        # só quando não houve falha, porque falha já vira caixa de aviso.
+        if resultado.sucesso:
+            caminho_ultimo = Path(resultado.sucesso[-1])
+            self._ultimo_arquivo = caminho_ultimo
+            self._var_ultimo_arquivo.set(
+                f"Último certificado: {_truncar(caminho_ultimo.name, 60)} "
+                "— clique para abrir"
+            )
+            self._rotulo_ultimo_arquivo.grid()
+            if not resultado.erros:
+                self.bell()
 
         if resultado.erros:
             messagebox.showwarning("Geração concluída com falhas", resumo)
         else:
-            self._var_status.set(f"Pronto — {len(resultado.sucesso)} certificado(s) em saida/")
+            self._var_status.set(
+                f"Pronto — {len(resultado.sucesso)} certificado(s) na pasta de saída"
+            )
 
     def _ao_cancelar_geracao(self, quantidade: int) -> None:
         """
@@ -2689,7 +5095,10 @@ class Aplicacao(tk.Tk):
         self._gerando = False
         self._atualizar_estado_da_interface()
         self._var_status.set("Cancelado")
-        self._log(f"Geração cancelada; {quantidade} certificado(s) foram gerados.")
+        self._log(
+            f"Geração cancelada; {quantidade} certificado(s) foram gerados.",
+            nivel="aviso",
+        )
         self._encerrar_se_pendente()
 
     def _ao_ocorrer_erro(self, mensagem: str) -> None:
@@ -2705,7 +5114,7 @@ class Aplicacao(tk.Tk):
         self._botao_selecionar_csv.configure(state="normal")
         self._var_status.set("Pronto")
         self._atualizar_estado_da_interface()
-        self._log(mensagem.splitlines()[0])
+        self._log(mensagem.splitlines()[0], nivel="erro")
         self._encerrar_se_pendente()
         messagebox.showerror("Erro", mensagem)
 
@@ -2714,15 +5123,28 @@ class Aplicacao(tk.Tk):
         if self._fechar_ao_terminar:
             self.destroy()
 
-    def _log(self, mensagem: str) -> None:
+    def _log(self, mensagem: str, nivel: str = "info") -> None:
         """
-        Acrescenta uma linha com horário à área de registro.
+        Acrescenta uma linha com horário e ícone à área de registro.
+
+        O nível define o ícone (NIVEIS_LOG) e a cor (tag `log-<nivel>`
+        configurada em `_criar_bloco_registro`). Níveis desconhecidos caem em
+        "info", porque um registro com cor errada é melhor do que um registro
+        perdido.
 
         Args:
             mensagem: Texto a registrar.
+            nivel: `"info"`, `"sucesso"`, `"aviso"` ou `"erro"`.
         """
+        chave = nivel if nivel in NIVEIS_LOG else "info"
+        icone = NIVEIS_LOG[chave]
+
         self._registro.configure(state="normal")
-        self._registro.insert("end", f"{time.strftime('%H:%M:%S')}  {mensagem}\n")
+        self._registro.insert(
+            "end",
+            f"{time.strftime('%H:%M:%S')}  {icone}  {mensagem}\n",
+            f"log-{chave}",
+        )
         self._registro.see("end")
         self._registro.configure(state="disabled")
 
@@ -2732,7 +5154,7 @@ class Aplicacao(tk.Tk):
     def destroy(self) -> None:
         """Derruba a janela e avisa o laço de eventos para não voltar a usá-la."""
         # As prévias abertas não interceptam o encerramento da janela principal,
-        # então os PDFs delas ficariam em `saida/_pre-visualizacao/`.
+        # então os PDFs delas ficariam na pasta de pré-visualização.
         for pasta in list(self._pastas_de_preview):
             _descartar_pasta_preview(pasta)
         self._pastas_de_preview.clear()
@@ -2841,11 +5263,6 @@ def main() -> int:
 
     try:
         app = Aplicacao()
-        try:
-            import sv_ttk
-            sv_ttk.set_theme("dark")
-        except ImportError:
-            pass  # Fallback gracefully
     except tk.TclError as erro:
         print(f"[ERRO] Não foi possível abrir a janela gráfica: {erro}")
         print("       Verifique se há um ambiente de desktop disponível.")
@@ -2874,14 +5291,14 @@ def iniciar_app() -> None:
 def _teste_persistencia_config_evento() -> None:
     """
     Valida que config_evento.json pode ser escrito e lido corretamente
-    numa pasta temporária, sem tocar no arquivo real do projeto.
+    numa pasta de dados temporária, sem tocar no arquivo real do usuário.
 
-    Este teste é isolado: usa um diretório temporário e restaura o
-    estado original de ARQUIVO_CONFIG_EVENTO ao terminar.
+    Este teste é isolado: redireciona `armazenamento.obter_pasta_dados` para
+    um diretório temporário e restaura a função original ao terminar.
     """
-    global ARQUIVO_CONFIG_EVENTO  # noqa: PLW0603
-
     import tempfile
+
+    original = armazenamento.obter_pasta_dados
 
     dados_exemplo = {
         "nome_palestra":     "Palestra Teste",
@@ -2897,9 +5314,13 @@ def _teste_persistencia_config_evento() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         caminho_tmp = Path(tmpdir) / "config_evento.json"
 
-        # Substitui temporariamente o arquivo real.
-        original = ARQUIVO_CONFIG_EVENTO
-        ARQUIVO_CONFIG_EVENTO = caminho_tmp
+        # Redireciona a pasta de dados para o diretório temporário: nem o
+        # arquivo do usuário nem a pasta real são tocados.
+        armazenamento.obter_pasta_dados = lambda: Path(tmpdir)  # type: ignore[assignment]
+        caminho = armazenamento.obter_caminho_config_evento()
+        assert caminho == caminho_tmp, (
+            f"o caminho do config_evento deveria ser {caminho_tmp}, veio {caminho}"
+        )
 
         try:
             # Escreve.
@@ -2928,7 +5349,7 @@ def _teste_persistencia_config_evento() -> None:
         except AssertionError as erro:
             print(f"[gui.py] FALHA no teste de persistência: {erro}")
         finally:
-            ARQUIVO_CONFIG_EVENTO = original
+            armazenamento.obter_pasta_dados = original  # type: ignore[assignment]
 
 if __name__ == "__main__":
     _teste_persistencia_config_evento()

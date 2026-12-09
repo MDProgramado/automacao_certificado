@@ -1,290 +1,328 @@
 # Gerador de Certificados
 
-Automação para gerar certificados de eventos e palestras a partir da planilha
-de participantes exportada do Google Forms.
+> Automação desktop para emissão em lote de certificados de eventos e
+> palestras, a partir da planilha de inscritos exportada do Google Forms.
+> Uma leitura de CSV até centenas de PDFs prontos — offline, com prévia,
+> cancelamento e tratamento de dados de verdade.
 
-O programa é uma interface gráfica (Tkinter) que lê a planilha, escreve os
-dados de cada participante sobre um modelo em PDF e salva um PDF por pessoa
-na pasta `saida/`. Também dá para juntar todos os certificados em um único
-PDF.
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![PyMuPDF](https://img.shields.io/badge/PDF-PyMuPDF-00447C)
+![Plataforma](https://img.shields.io/badge/plataforma-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
+![Status](https://img.shields.io/badge/status-em%20produção-brightgreen)
+![Testes](https://img.shields.io/badge/testes-8%2F8%20smoke%20test-brightgreen)
 
-## Sumário
+---
 
+## Índice
+
+- [O problema](#o-problema)
 - [O que o programa faz](#o-que-o-programa-faz)
-- [Requisitos](#requisitos)
-- [Instalação](#instalação)
-- [Como usar](#como-usar)
-- [A planilha de participantes](#a-planilha-de-participantes)
-- [Modelos de certificado](#modelos-de-certificado)
-- [Fontes](#fontes)
-- [Arquivos gerados](#arquivos-gerados)
-- [Estrutura do projeto](#estrutura-do-projeto)
+- [Destaques de engenharia](#destaques-de-engenharia)
+- [Arquitetura](#arquitetura)
+- [Fluxo completo da aplicação](#fluxo-completo-da-aplicação)
+- [Decisões técnicas](#decisões-técnicas)
+- [Funcionalidades](#funcionalidades)
+  - [Pipeline de dados da planilha](#pipeline-de-dados-da-planilha)
+  - [Motor de templates (v1 e v2)](#motor-de-templates-v1-e-v2)
+  - [Geração em lote: progresso, cancelamento e segurança](#geração-em-lote-progresso-cancelamento-e-segurança)
+  - [Camada de armazenamento](#camada-de-armazenamento)
+- [Qualidade de código](#qualidade-de-código)
 - [Testes](#testes)
-- [Diagnóstico de problemas](#diagnóstico-de-problemas)
-- [Limitações conhecidas](#limitações-conhecidas)
+- [Stack](#stack)
+- [Início rápido](#início-rápido)
+- [Como construir o executável](#como-construir-o-executável)
+- [Formato da planilha](#formato-da-planilha)
+- [Onde ficam os arquivos](#onde-ficam-os-arquivos)
+- [Estrutura do projeto](#estrutura-do-projeto)
+- [Limitações conhecidas e roadmap](#limitações-conhecidas-e-roadmap)
 - [Licença](#licença)
+
+---
+
+## O problema
+
+Um evento acadêmico com dezenas de palestras — o projeto **Educação Química
+em Debate (EQD)**, do Instituto de Química da UFBA — recebe centenas de
+inscrições pelo Google Forms. Ao final de cada parada, alguém precisa emitir
+um certificado por participante, com nome, palestra, data e carga horária,
+sobre um modelo institucional.
+
+Fazer isso à mão é lento e propenso a erro. Fazer com uma macro de planilha
+é frágil. Este projeto resolve o problema de ponta a ponta: **lê a planilha
+como ela sai do Forms, limpa e valida os dados, escreve sobre o modelo PDF e
+salva um certificado por pessoa** — com prévia antes do lote e cancelamento
+durante.
+
+Já foi usado em produção para gerar certificados reais das paradas do EQD.
+
+---
 
 ## O que o programa faz
 
-1. Lê a planilha de participantes (CSV ou XLSX) e limpa os dados: remove
-   linhas sem nome ou sem e-mail, padroniza a escrita dos nomes e descarta
-   duplicidades.
-2. Escolhe um modelo em PDF da pasta `templates/` e mostra uma prévia.
-3. Escreve nome, palestra, data e carga horária sobre o modelo, nas posições
-   definidas no modelo.
-4. Gera um PDF por participante em `saida/`, com barra de progresso e botão
-   para cancelar.
-5. Mostra na tela quantas pessoas serão certificadas e quantas têm os dados
-   completos.
+1. **Lê a planilha** (CSV ou XLSX), detectando automaticamente encoding
+   (`utf-8-sig`, `utf-8`, `latin-1`) e separador (`,` ou `;`).
+2. **Limpa e valida os dados**: remove linhas sem nome/e-mail, deduplica por
+   (e-mail, palestra), padroniza a escrita dos nomes e filtra por presença.
+3. **Aplica o modelo**: escolhe o PDF de certificado, importa de qualquer
+   pasta do computador e mostra a miniatura.
+4. **Gera em lote**: um PDF por participante, com barra de progresso,
+   log detalhado e botão de cancelamento.
+5. **Deixa conferir antes**: pré-visualização de 1 certificado ou de 5
+   aleatórios, além de um editor visual de posição/tamanho/cor dos campos.
+6. **Nunca apaga o que você fez**: arquivos existentes não são sobrescritos,
+   e o programa roda 100% offline.
+7. **Cuida da primeira execução**: cria um modelo de exemplo embutido
+   quando a pasta de modelos está vazia, abre uma janela de boas-vindas
+   com os três passos (uma única vez, lembrada por um marcador) e traz
+   uma janela de Ajuda completa no botão do cabeçalho.
 
-A aba **Editar Template** permite ajustar posição, tamanho, cor e alinhamento
-de cada campo, com prévia imediata e gravação no arquivo JSON do modelo.
+---
 
-## Requisitos
+## Destaques de engenharia
 
-- Python 3.10 ou superior (testado no 3.13).
-- Windows, macOS ou Linux com interface gráfica.
-- Tkinter, que já vem com o Python no Windows e no macOS. No Linux:
-  `sudo apt install python3-tk`.
-- As bibliotecas do `requirements.txt`: PyMuPDF, pandas, Pillow e openpyxl.
+O que separa este projeto de um script que "só funciona no meu computador":
 
-## Instalação
+- **Arquitetura em camadas com regra de dependência explícita**
+  (`gui → {dados, templates, gerador} → armazenamento`). Nenhum módulo de
+  negócio conhece Tkinter — a interface é apenas um consumidor.
+- **Thread-safety por contrato**: o worker nunca toca em um widget; a UI nunca
+  bloqueia. A comunicação é unidirecional, via `queue.Queue` + `after()`.
+- **Padrão de cancelamento corrigido**: `CancelarGeracao(BaseException)`
+  atravessa o `except Exception` que protege o callback do gerador — é o tipo
+  de detalhe que costuma quebrar em produção e foi resolvido de propósito.
+- **Zero binários externos**: PyMuPDF substituiu `reportlab` + `pypdfium2` +
+  `pdf2image`/poppler. Um `pip install` e roda, inclusive no Python 3.13.
+- **Resiliência de I/O**: nunca sobrescreve arquivos (sufixo `_2`, `_3`...),
+  remove PDF parcial em falha, `finally: close()` em toda abertura, e
+  remoção com retries no smoke test (Windows/OneDrive/antivírus seguram
+  arquivos).
+- **Tipagem forte**: `from __future__ import annotations`, dataclasses,
+  `X | None`, generics e docstrings com `Args`/`Returns`/`Raises`.
+- **Tratamento de erros em 3 camadas**: traceback no log → `messagebox`
+  amigável → `stderr` como fallback, com códigos de saída documentados
+  (`0`/`1`/`130`).
+- **Pre-flight check**: antes de abrir a janela, `_validar_ambiente()`
+  confere 14 funções, TkVersion e `ImageTk` e lista o que falta em linguagem
+  humana — em vez de um `ImportError` no meio da tela.
+- **Mensagens de erro acionáveis**: quando falta uma coluna, o erro lista
+  *as colunas encontradas* **e** *os rótulos aceitos*, para o usuário
+  corrigir sem abrir o código.
+- **Teste de fumaça de 8 etapas**, sem dependências de teste, com exit code
+  `0`/`1` — pronto para CI.
 
-```bash
-git clone <url-do-repositorio>
-cd gerador-certificados
+---
 
-python -m venv .venv
+## Arquitetura
+
+```
+                        ┌──────────────────────────────┐
+                        │            main.py           │
+                        │  logging · pastas · erros    │
+                        │     códigos de saída         │
+                        └──────────────┬───────────────┘
+                                       │ cria
+                                       ▼
+        ┌─────────────────────────────────────────────────────┐
+        │                    src/gui.py                       │
+        │   Aba "Gerar Certificados"   │  Aba "Editar Template"│
+        │   (4 blocos + log)           │  (editor visual)      │
+        └───────┬───────────────┬──────┴──────────┬────────────┘
+                │               │                 │   apenas consome
+   ┌────────────▼───┐   ┌───────▼──────┐   ┌──────▼────────┐
+   │  src/dados.py  │   │src.templates │   │  src/gerador  │
+   │  ler CSV/XLSX  │   │ modelos, JSON│   │ escrever PDFs │
+   │  limpar/dedup  │   │ fontes, prév.│   │ lote, união   │
+   │  presença      │   │ v1 e v2      │   │ progresso     │
+   └───────┬────────┘   └──────┬───────┘   └──────┬────────┘
+           │                   │                   │
+           └───────────────────┴───────┬───────────┘
+                                       ▼
+                        ┌──────────────────────────────┐
+                        │      src/armazenamento.py    │
+                        │  caminhos graváveis          │
+                        │  pasta do usuário · migração │
+                        └──────────────────────────────┘
 ```
 
-Ative o ambiente virtual:
+**Regra de dependência:** `gui` importa os módulos de negócio; os módulos de
+negócio importam apenas `armazenamento`. Nenhum deles importa `tkinter`.
+Isso permite rodar cada etapa isoladamente pela linha de comando
+(`python -m src.dados`, `python -m src.gerador`) e é o que viabiliza os
+testes headless.
 
-```bash
-# Windows
-.venv\Scripts\activate
+---
 
-# Linux e macOS
-source .venv/bin/activate
+## Fluxo completo da aplicação
+
 ```
-
-Instale as dependências:
-
-```bash
-python -m pip install -r requirements.txt
-```
-
-## Como usar
-
-```bash
 python main.py
+   │
+   ├─ logging configurado (INFO; DEBUG com GERADOR_DEBUG=1)
+   ├─ pasta de dados criada/migrada (armazenamento)
+   ├─ _validar_ambiente()  →  checagem prévia de 14 dependências
+   └─ GUI (ttk.Notebook, 2 abas)
+        │
+        ├── ABA 1 · Gerar Certificados
+        │    1. Fonte de dados ──► thread de carga
+        │         carregar_csv()   → encoding + separador detectados
+        │         tratar_dados()   → strip, dedup, nome por extenso, presença
+        │         fila de eventos  → seletor de palestras + contadores
+        │
+        │    2. Seleção ── palestra · modelo (importar/miniatura) ·
+        │                  filtro "assistiu completo"
+        │
+        │    3. Dados do evento ── data por extenso, carga horária,
+        │         coordenador, assinatura (imagem)  → config_evento.json
+        │
+        │    4. Geração ──► snapshot (deepcopy do modelo)
+        │                      │
+        │                      ▼
+        │                   thread worker
+        │                      │  por participante:
+        │                      │   open(modelo) → máscara → spans colidentes
+        │                      │   removidos → escrita v1/v2 → save(deflate)
+        │                      │   → saida/certificado_<slug>.pdf
+        │                      ▼
+        │                   fila: progresso | concluído | cancelado | erro
+        │
+        └── ABA 2 · Editar Template
+             campo → X/Y/tamanho/cor/âncora/máscara → prévia ao vivo
+             → Aplicar · Salvar no JSON · Restaurar padrão
 ```
 
-As pastas `templates/` e `saida/` são criadas automaticamente na primeira
-execução, se ainda não existirem.
+**Contrato de concorrência** (o ponto mais delicado do app):
 
-Na aba **Gerar Certificados**:
-
-1. **Selecionar CSV...** — escolha a planilha. O programa aceita `.csv` e
-   `.xlsx`; a planilha do Google Forms é exportada em CSV.
-2. **Palestra** — o seletor é preenchido com as palestras encontradas na
-   planilha. Deixe em "todas" para gerar de uma vez.
-3. **Modelo** — escolha o modelo da pasta `templates/`. O botão **Atualizar**
-   relê a pasta depois que você copiar um PDF novo para lá. A miniatura ao lado
-   mostra o modelo selecionado.
-4. **Data do evento** e **Carga horária** — textos que entram em todos os
-   certificados. A data é digitada como `DD/MM/AAAA`; ela sai por extenso no
-   certificado ("12 de agosto de 2026").
-5. **Gerar apenas para quem assistiu completo** — quando marcado, só quem
-   respondeu que assistiu recebe certificado. Se a planilha não tiver coluna de
-   presença, a opção é ignorada e todos recebem.
-6. **Pré-visualizar 1** — gera um certificado de exemplo e mostra o resultado
-   em uma janela separada, para conferir a posição dos textos antes de gerar o
-   lote. O arquivo da prévia é apagado em seguida.
-7. **GERAR TODOS** — gera os certificados, um por vez, com barra de progresso.
-   Para interromper, feche a janela e confirme: o certificado que estiver
-   sendo escrito termina, e os que já saíram ficam em `saida/`.
-8. **Abrir pasta de saída** — abre `saida/` no explorador de arquivos.
-
-A área de **Registro** mostra o que aconteceu a cada etapa: linhas lidas,
-descartadas, presenceados, sucessos e erros.
-
-**Aviso de Privacidade (Dados do Evento):**
-Ao fechar a janela, os campos preenchidos no bloco "3. Dados do evento" são
-salvos no arquivo `config_evento.json` na raiz do projeto, para poupar
-digitação na próxima execução. Este arquivo é estritamente local e não é
-enviado para a internet. Tenha ciência de que dados como o nome do coordenador
-ficam salvos em cache na sua máquina.
-
-Na aba **Editar Template**: escolha o campo na lista, ajuste **X**, **Y**,
-**Tamanho**, **Cor** e **Âncora**, veja a prévia e use **Aplicar alterações**.
-**Salvar no JSON** grava no arquivo `.json` ao lado do PDF do modelo;
-**Restaurar padrão** volta aos campos gerados automaticamente.
-
-Para ver o log detalhado no console:
-
-```bash
-# Windows (PowerShell)
-$env:GERADOR_DEBUG = "1"; python main.py
-
-# Linux e macOS
-GERADOR_DEBUG=1 python main.py
+```
+worker (thread)  ──fila.put(...)──►  queue.Queue  ──self.after(100ms)──►  UI (main thread)
 ```
 
-## A planilha de participantes
+- A worker **nunca** escreve em um widget.
+- A UI **nunca** bloqueia: carga e geração rodam fora da thread principal.
+- A worker opera sobre um **snapshot** (`deepcopy` do modelo + `replace` da
+  config) — o usuário pode mexer na interface durante a geração sem corromper
+  o lote.
 
-O formato esperado é o da exportação do Google Forms: uma linha por pessoa, uma
-coluna por pergunta.
+---
 
-| Coluna | Obrigatória | Rótulos aceitos |
+## Decisões técnicas
+
+| Decisão | Alternativa descartada | Por quê |
 |---|---|---|
-| Nome | sim | `nome`, `nome completo`, `nome e sobrenome`, `full name`, `nome do participante`, `participante` |
-| E-mail | sim | `e-mail`, `email`, `e mail`, `correio eletronico` |
-| Palestra | não | `palestra`, `qual palestra`, `nome da palestra`, `sessao`, `evento` |
-| Presença | não | `voce assistiu a palestra completa`, `assistiu a palestra completa`, `compareceu`, `participou` e afins |
+| **PyMuPDF** para PDF | `reportlab` + `pypdfium2` + `pdf2image` | Os templates **já são** PDFs e a saída também. O PyMuPDF entrega leitura em pontos, escrita de texto e rasterização num único pacote, com wheels para Python 3.13 e **sem binários externos** (poppler). |
+| **Tkinter/ttk** | Flask/web, PyQt | Desktop offline, zero dependência de instalação (vem com o Python), distribuível como `.exe`. Tema `clam` por previsibilidade entre sistemas. |
+| **pandas + openpyxl** | `csv` da stdlib | Detecção de colunas por rótulo normalizado, `groupby`/`agg` do resumo de presença, leitura de `.xlsx`. |
+| **JSON ao lado do PDF** | Banco de dados | O modelo é um artefato portátil: PDF + `.json` com as posições. Copiar dois arquivos leva o template inteiro para outra máquina. |
+| **Pasta de dados do usuário** | Gravar no diretório do projeto | Essencial para distribuir como `.exe`: o PyInstaller extrai para um temp a cada start — nada ao lado do executável sobrevive. |
+| **Cancelamento via `BaseException`** | Flag booleana | O gerador protege o callback de progresso com `except Exception`; uma flag seria engolida. `BaseException` atravessa essa barreira de propósito. |
+| **Smoke test sem pytest** | pytest | O teste precisa rodar com o mesmo `requirements.txt` do programa — um runner a menos, zero fricção para quem só quer verificar. |
 
-A comparação dos rótulos ignora acentos, maiúsculas e pontuação, então
-"Nome Completo" e "nome completo" são a mesma coluna.
+---
 
-O que o programa faz com os dados:
+## Funcionalidades
 
-- Descarta colunas totalmente vazias e aplica `strip` nos textos.
-- Padroniza a escrita dos nomes: "JOÃO DA SILVA" vira "João da Silva", com as
-  partículas `de`, `da`, `do`, `das`, `dos` e `e` sempre em minúsculas.
-- Converte o e-mail para minúsculas.
-- Remove linhas sem nome ou sem e-mail.
-- Remove duplicidades por (e-mail, palestra), mantendo a primeira ocorrência.
-- Considera presença as respostas `sim`, `s`, `yes`, `y`, `true` e `1`.
+### Pipeline de dados da planilha
 
-A leitura do CSV detecta o encoding (UTF-8 com ou sem BOM, latin-1) e o
-separador (`;`, o padrão do Google Forms, ou `,`). No caso do separador, o
-programa tenta de novo com ponto e vírgula e reporta um erro claro se as
-colunas não fizerem sentido.
+`src/dados.py` — a etapa que mais evoluiu, porque planilha do mundo real é
+suja:
 
-Exemplo de planilha válida:
+- **Detecção de formato**: encoding (`utf-8-sig` → `utf-8` → `latin-1`) e
+  separador (`,` → `;`, com retry) testados por tentativa, não por chute.
+- **Detecção de colunas por rótulo normalizado**: acentos, maiúsculas e
+  pontuação são ignorados, com fallback por substring e pontuação de chaves.
+  Ausência de coluna gera erro listando o que foi encontrado **e** o que é
+  aceito.
+- **Higiene**: descarte de colunas vazias, `strip` geral, remoção de linhas
+  sem nome ou e-mail.
+- **Normalização de nomes**: `"JOÃO DA SILVA"` → `"João da Silva"`, com as
+  partículas `de/da/do/das/dos/e` e contrações (`d'`) tratadas.
+- **Deduplicação** por (e-mail, palestra), mantendo a primeira ocorrência.
+- **Filtro de presença**: `sim`, `s`, `yes`, `y`, `true`, `1` — com
+  degradação elegante: se a planilha não tem coluna de presença, o filtro é
+  ignorado e todos recebem.
+- **Planilha de palestra única**: o seletor some e o nome vem do formulário
+  de dados do evento.
 
-```csv
-Nome completo;E-mail;Palestra;Você assistiu a palestra completa?
-Ana Souza;ana@exemplo.com;Inteligência Artificial;Sim
-João da Silva;joao@exemplo.com;Inteligência Artificial;sim
-Bruno Costa;bruno@exemplo.com;Python para Todos;S
-Carla Nunes;;Python para Todos;Sim
-```
+### Motor de templates (v1 e v2)
 
-Nesse exemplo, o certificado é gerado para Ana, João e Bruno. Carla é
-descartada por não ter e-mail.
+Dois schemas de metadados, ambos salvos em `.json` ao lado do PDF:
 
-## Modelos de certificado
+- **v1 — `campos`**: posições pontuais `(x, y)` com âncora, fonte, tamanho e
+  cor, escritas com `insert_text`. A `y` é o topo da linha, convertida para
+  baseline com `ASCENDER_FALLBACK = 0.8` (valor medido para
+  Times/Helvetica/Arial).
+- **v2 — `blocos`** (padrão atual): tipos `paragrafo` (retângulo + wrap e
+  justificação via `insert_textbox`), `linha` e `imagem` (assinatura ou
+  logotipo, com opacidade).
+- **Placeholders** (`{nome}`, `{palestra}`, `{data_evento}`,
+  `{carga_horaria}`, `{coordenador}`...): chave ausente vira string vazia,
+  nunca `KeyError` no meio de um lote.
+- **Herança de estilo**: bloco sem fonte/cor herda o estilo do span
+  original do PDF na mesma região — com memoização (`CacheEstilo`), um lote
+  de N participantes custa **uma única varredura** do template.
+- **Máscara inteligente**: retângulo branco antes de escrever **e** remoção
+  automática dos spans colidentes (com 4 pt de folga) — resolve o clássico
+  bug de texto duplicado por cima do modelo.
+- **Edição visual**: a aba *Editar Template* ajusta posição, tamanho, cor,
+  âncora, alinhamento e máscara com prévia imediata, e grava no JSON.
 
-Os modelos são **arquivos PDF** de página única, colocados na pasta
-`templates/`. A referência é A4 paisagem (842 x 595 pt), mas qualquer tamanho
-funciona: as coordenadas dos campos são lidas do próprio PDF, em pontos.
+### Geração em lote: progresso, cancelamento e segurança
 
-O arquivo que vem com o projeto (`templates/LEIA-ME.md`) explica a estrutura
-completa do JSON de metadados. Em resumo:
+- **Prévia antes do lote**: `Pré-visualizar 1` ou `Prévia aleatória (5)` —
+  esta última ordenada por tamanho de nome, para pegar os casos extremos de
+  quebra de linha.
+- **Barra de progresso + log por nível** (`ℹ ✓ ⚠ ✗` com cores), alimentado
+  pela fila de eventos.
+- **Cancelamento seguro**: a exceção chega ao worker, o certificado em
+  andamento termina, os já gravados ficam em `saida/`.
+- **Idempotência**: nunca sobrescreve — sufixo `_2`, `_3`... — então rodar o
+  lote duas vezes não apaga o primeiro.
+- **Saída otimizada**: `save(garbage=3, deflate=True)`; nomes sanitizados
+  sem acento; união em PDF único (`unir_em_pdf`) que remove o parcial em
+  falha e bloqueia destino = entrada.
 
-- Um PDF sozinho já funciona: o programa distribui os campos automaticamente
-  no terço inferior da página.
-- Um `.json` com o mesmo nome do PDF (`evento_2026.json`) descreve exatamente
-  onde cada texto é escrito:
+### Camada de armazenamento
 
-```json
-{
-  "campos": {
-    "nome": {
-      "x": 421.0,
-      "y": 380.0,
-      "ancora": "center",
-      "fonte": "helv",
-      "tamanho": 36.0,
-      "cor": "#212121",
-      "negrito": true,
-      "italico": false
-    }
-  },
-  "dpi_aproximado": 300
-}
-```
+Todo caminho gravável passa por `src/armazenamento.py`, que centraliza:
 
-Campos disponíveis para o JSON: `titulo`, `evento`, `palestrante`, `nome`,
-`palestra`, `data`, `local`, `carga_horaria` e `email`. Campos que não
-aparecem no JSON mantêm o valor do padrão automático.
+- A pasta de dados por sistema operacional (`%APPDATA%`, `~/Library/...`,
+  `~/.config/...`, fallback `~/.gerador_certificados/`).
+- Subpastas `modelos/`, `saida/`, `fontes/`, `assinaturas/`.
+- **Migração não-destrutiva** do modo antigo: `templates/` é copiado para a
+  pasta de dados e *renomeado* para `templates_backup_migrado/` — nada é
+  apagado.
+- Persistência de `config_evento.json` e de arquivos recentes.
 
-O `dpi_aproximado` é apenas informativo. As dimensões dos certificados e as
-coordenadas dos textos são sempre em **pontos** (1 pt = 1/72 polegada),
-porque é a unidade nativa do PDF.
+O comentário no topo do arquivo documenta **por que** essa camada existe
+(PyInstaller extrai para temp a cada start) — decisões explicadas no código,
+não só na cabeça de quem escreveu.
 
-Arquivos que começam com `_` ou com `.` são ignorados pela listagem de
-modelos — é assim que o smoke test cria um modelo temporário sem que ele
-apareça na interface.
+---
 
-## Fontes
+## Qualidade de código
 
-As fontes internas do PyMuPDF não precisam de arquivo externo:
-
-| Nome no JSON | Fonte |
+| Prática | Onde |
 |---|---|
-| `helv` | Helvetica |
-| `tiro` | Times-Roman |
-| `cour` | Courier |
-| `symb` | Symbol |
-| `zadb` | ZapfDingbats |
+| Dataclasses de domínio (`ConfiguracaoGeracao`, `ResultadoGeracao`) | `src/gerador.py` |
+| Docstrings com `Args`/`Returns`/`Raises` | todos os módulos `src/` |
+| Import tardio de Tkinter só no caminho de erro | `main.py` |
+| `finally: documento.close()` em toda abertura de PDF | `src/gerador.py` |
+| `# noqa: BLE001` **com justificativa** onde a exceção é engolida de propósito | `src/gerador`, `src/gui.py` |
+| Cache de estilo memoizado no lote | `src/gerador.py` |
+| Erros com colunas encontradas + rótulos aceitos | `src/dados.py` |
+| Remoção com retries (Windows/OneDrive/antivírus) | `tests/smoke_test.py` |
+| Modo demonstração por módulo (`python -m src.dados`) | `dados`, `templates`, `gerador` |
+| Logging com níveis e `GERADOR_DEBUG=1` | `main.py` |
 
-Para usar uma fonte sua, o campo `fonte` aceita:
-
-1. O caminho do arquivo (`.ttf`, `.otf` ou `.ttc`), absoluto ou relativo.
-2. Um nome lógico, como `"arial"`, resolvido nesta ordem: pasta
-   `templates/fontes/`, depois as fontes do sistema.
-3. As variantes de negrito e itálico são procuradas automaticamente: colocando
-   `Arial.ttf` na pasta permite usar `negrito: true` e `italico: true`, que
-   procuram `Arial-Bold.ttf` e `Arial-Italic.ttf` ao lado.
-
-Se a fonte não for encontrada, o erro lista exatamente quais caminhos foram
-tentados.
-
-## Arquivos gerados
-
-Os certificados vão para `saida/`, com o nome
-`certificado_<participante>_<palestra>.pdf`. Nomes longos ou com acentos são
-convertidos para minúsculas sem acento, para não dar problema em sistemas
-antigos.
-
-O programa nunca sobrescreve um certificado existente: se o nome já está em
-uso, o próximo arquivo recebe o sufixo `_2`, depois `_3`. Rodar a geração duas
-vezes no mesmo dia produz dois conjuntos de arquivos, e não apaga o primeiro.
-
-A pré-visualização é montada em uma pasta temporária dentro de
-`saida/_pre-visualizacao/` e apagada assim que a imagem aparece na tela.
-
-## Estrutura do projeto
-
-```
-gerador-certificados/
-├── main.py                  # ponto de entrada: pastas, logging, tratamento de erros
-├── requirements.txt
-├── README.md
-├── src/
-│   ├── __init__.py
-│   ├── dados.py             # leitura e tratamento da planilha
-│   ├── templates.py         # modelos, metadados, fontes e prévia
-│   ├── gerador.py           # escrita dos PDFs e união em arquivo único
-│   └── gui.py               # interface Tkinter
-├── tests/
-│   ├── __init__.py
-│   └── smoke_test.py        # teste do fluxo completo
-├── templates/               # modelos em PDF (+ JSON opcional) e fontes
-│   └── LEIA-ME.md           # documentação do formato dos modelos
-└── saida/                   # certificados gerados
-```
+---
 
 ## Testes
-
-O teste de fumaça (`smoke test`) roda o fluxo inteiro e não depende do pytest:
 
 ```bash
 python -m tests.smoke_test
 ```
 
-Ele imprime o resultado de cada etapa e um resumo no final:
+Um único comando roda o **fluxo inteiro**, sem pytest, com exit code
+`0`/`1` (CI-friendly):
 
 ```
 [1/8] Ambiente: pastas e modelo disponível ... OK
@@ -299,71 +337,253 @@ Ele imprime o resultado de cada etapa e um resumo no final:
 8/8 etapas OK em 0.8s
 ```
 
-Uma etapa que falha não interrompe as outras: o teste mostra todas as falhas
-de uma vez. O código de saída é `0` quando tudo passa e `1` quando alguma
-etapa falha, o que permite usá-lo em CI. O teste cria arquivos temporários
-apenas em `templates/` e `saida/`, e apaga tudo o que criou ao final — mesmo
-quando é interrompido.
+Características:
 
-Os módulos também têm um modo de demonstração, útil para conferir cada parte
-separadamente:
+- **Não aborta no primeiro erro** — mostra todas as falhas de uma vez.
+- **Verifica o conteúdo, não só a existência**: confere o texto *dentro* do
+  PDF via `page.get_text()`.
+- **Idempotente e autolimpável**: cria apenas arquivos com prefixo `_`
+  (invisíveis na listagem da GUI) e remove tudo ao final — inclusive quando
+  interrompido.
+- **Determinístico**: CSVs e PDFs sintéticos gerados no momento.
+
+Verificação rápida de cada camada, sem abrir a interface:
 
 ```bash
-python -m src.dados       # leitura e tratamento da planilha
-python -m src.templates   # modelos, metadados e fontes
-python -m src.gerador     # geração de certificados e união
+python -m src.dados        # leitura e tratamento da planilha
+python -m src.templates    # modelos, metadados, fontes e prévia
+python -m src.gerador      # geração de certificados e união
 ```
 
-Nenhum desses três comandos abre a interface gráfica.
+---
 
-## Diagnóstico de problemas
+## Stack
 
-**"Não foi possível identificar a coluna de nome"**
-O rótulo da coluna não está na lista de nomes aceitos. A mensagem de erro
-mostra quais colunas foram encontradas: renomeie a coluna no Google Forms para
-uma das formas aceitas, ou ajuste a planilha antes de exportar.
+| Camada | Tecnologia |
+|---|---|
+| Linguagem | Python 3.10+ (testado no 3.13) |
+| Interface | Tkinter/ttk — tema `clam`, fontes Segoe UI/Consolas |
+| PDF | PyMuPDF (`pymupdf`) |
+| Dados | pandas, openpyxl |
+| Imagens/preview | Pillow |
+| Persistência | JSON + arquivos em disco (sem banco) |
+| Testes | smoke test em stdlib + deps de produção |
+| Redes/serviços | nenhum — 100% offline |
 
-**O certificado saiu com o texto no lugar errado**
-O modelo não tem JSON de metadados, então os campos ficaram na posição
-automática. Use a aba **Editar Template** para ajustar e salvar no JSON.
+---
 
-**A fonte não foi encontrada**
-O erro lista as pastas e os arquivos que foram tentados. Coloque a fonte em
-`templates/fontes/` ou informe o caminho completo no campo `fonte` do JSON.
+## Início rápido
 
-**"Nenhum certificado informado para unir"**
-A lista de certificados a unir está vazia. Gere os certificados antes de
-chamar a união.
+```bash
+git clone <url-do-repositorio>
+cd gerador-certificados
 
-**A janela não abre no Linux**
-Falta o Tkinter: `sudo apt install python3-tk`.
+python -m venv .venv
 
-**O console mostra acentos quebrados**
-O terminal está em uma codificação antiga. Rode com `python -X utf8 main.py`,
-ou defina a codificação UTF-8 no terminal.
+# Windows
+.venv\Scripts\activate
+# Linux / macOS
+source .venv/bin/activate
 
-## Limitações conhecidas
+python -m pip install -r requirements.txt
+python main.py
+```
 
-- Os modelos são PDFs de página única. Se o PDF tiver mais de uma página, só a
-  primeira é usada e o programa avisa.
-- Os textos são escritos com as fontes do PyMuPDF ou com fontes TrueType/OpenType
-  locais. Não há suporte a tipos decorativos com efeitos, curvas de texto ou
-  imagens rasterizadas dentro do texto.
-- O modelo não é alterado: os certificados são cópias do PDF com o texto
-  escrito por cima. Para mudar o desenho, é preciso editar o PDF de origem.
-- Nomes com sufixo `_2` podem se acumular em `saida/` se o evento for
-  reprocessado muitas vezes. A limpeza é manual, por opção: o programa não
-  apaga nada que você possa querer guardar.
-- Não há geração em segundo plano entre execuções do programa: fechar a
-  janela durante uma geração interrompe o lote, mas os certificados já
-  gravados ficam em `saida/`.
-- A planilha é lida inteira na memória. Planilhas com dezenas de milhares de
-  linhas podem ficar lentas.
+Requisitos: Python 3.10+, interface gráfica disponível. No Linux, o Tkinter
+vem fora do pacote padrão: `sudo apt install python3-tk`.
+
+| Comando | O que faz |
+|---|---|
+| `python main.py` | Abre a interface |
+| `python -m tests.smoke_test` | Teste de fumaça de 8 etapas (exit 0/1) |
+| `python -m src.dados` | Demo do pipeline de planilha |
+| `python -m src.templates` | Demo dos modelos e preview |
+| `python -m src.gerador` | Demo da geração e união |
+| `python calibrar_eqd.py` | Recalibra o JSON do modelo EQD a partir do PDF real |
+| `GERADOR_DEBUG=1 python main.py` | Log detalhado no console |
+| `python -X utf8 main.py` | Workaround para acentos quebrados no terminal |
+
+---
+
+## Como construir o executável
+
+Dá para distribuir o programa como aplicativo compilado — quem recebe não
+precisa ter Python instalado.
+
+### Pré-requisitos
+
+```bash
+python -m pip install -r requirements.txt       # dependências do programa
+python -m pip install -r requirements-dev.txt   # PyInstaller, só para o build
+```
+
+### Passo a passo
+
+**1. Gere o ícone** (uma única vez por clone — o arquivo não versiona):
+
+```bash
+python scripts/gerar_icone.py
+```
+
+**2. Rode o build:**
+
+```bat
+scripts\build.bat        :: Windows
+```
+
+```bash
+./scripts/build.sh       :: Linux / macOS
+```
+
+O script cuida de tudo: gera o ícone se ele faltar, roda o PyInstaller com
+os parâmetros certos e copia `instalar_atalho.bat`, `icone.ico` e
+`leia-me_distribuicao.txt` para a pasta de distribuição.
+
+**3. O resultado fica em `dist/GeradorCertificados/`** — o `.exe` ao lado
+da pasta `_internal/` com todas as bibliotecas.
+
+### O comando bruto, por trás do script
+
+```bash
+python -m PyInstaller --noconfirm --onedir --windowed ^
+  --name "GeradorCertificados" ^
+  --icon assets/icone.ico ^
+  --exclude-module numba --exclude-module llvmlite ^
+  --hidden-import openpyxl --hidden-import PIL.ImageTk ^
+  --collect-submodules openpyxl main.py
+```
+
+No Linux/macOS, troque `^` por `\` (ou escreva em uma linha contínua).
+
+Por que esses parâmetros:
+
+| Parâmetro | Motivo |
+|---|---|
+| `--onedir` | Abre mais rápido que `--onefile` (não extrai tudo para um temp a cada start), sofre menos falsos positivos do Windows Defender e é mais fácil de depurar — a pasta `_internal/` abre num editor. |
+| `--windowed` | Sem janela de console. O log da aplicação continua visível na aba de registro da própria interface. |
+| `--exclude-module numba --exclude-module llvmlite` | O pandas os cita opcionalmente; sem eles o build é menor e bem mais rápido, e nada do que o programa usa depende deles. |
+| `--hidden-import openpyxl` | O pandas importa o leitor de Excel dinamicamente — a análise estática do PyInstaller sozinha não o enxerga. |
+
+### Como distribuir
+
+1. Envie a pasta **`dist/GeradorCertificados/` inteira** (zip funciona). Ela
+   já acompanha o `leia-me_distribuicao.txt` — o passo a passo para quem
+   recebe, com os caminhos das pastas e a solução de problemas comuns.
+2. Quem receber roda **`instalar_atalho.bat` uma vez** — ele cria o atalho
+   "Gerador de Certificados" na Área de Trabalho do usuário atual, com ícone
+   e pasta de inicialização corretos, **sem pedir administrador**.
+3. Pronto: a partir daí é só usar o atalho. A pasta de dados continua em
+   `%APPDATA%\GeradorCertificados\` ([detalhes](#onde-ficam-os-arquivos)).
+
+---
+
+## Formato da planilha
+
+Uma linha por pessoa, uma coluna por pergunta — o formato do Google Forms.
+
+| Coluna | Obrigatória | Rótulos aceitos |
+|---|---|---|
+| Nome | sim | `nome`, `nome completo`, `nome e sobrenome`, `full name`, `nome do participante`, `participante` |
+| E-mail | sim | `e-mail`, `email`, `e mail`, `correio eletronico` |
+| Palestra | não | `palestra`, `qual palestra`, `nome da palestra`, `sessao`, `evento` |
+| Presença | não | `voce assistiu a palestra completa`, `assistiu a palestra completa`, `compareceu`, `participou` e afins |
+
+```csv
+Nome completo;E-mail;Palestra;Você assistiu a palestra completa?
+Ana Souza;ana@exemplo.com;Inteligência Artificial;Sim
+João da Silva;joao@exemplo.com;Inteligência Artificial;sim
+Bruno Costa;bruno@exemplo.com;Python para Todos;S
+Carla Nunes;;Python para Todos;Sim
+```
+
+Neste exemplo, Ana, João e Bruno recebem certificado. Carla é descartada por
+não ter e-mail.
+
+---
+
+## Onde ficam os arquivos
+
+Tudo que o programa grava fica na **pasta de dados do usuário**, fora do
+projeto — é o que permite distribuir como `.exe`.
+
+| Sistema | Caminho |
+|---|---|
+| Windows | `%APPDATA%\GeradorCertificados\` |
+| macOS | `~/Library/Application Support/GeradorCertificados/` |
+| Linux | `~/.config/GeradorCertificados/` (ou `$XDG_CONFIG_HOME`) |
+| Fallback | `~/.gerador_certificados/` |
+
+| Dentro dela | Conteúdo |
+|---|---|
+| `modelos/` | PDFs de modelo e seus `.json` de metadados |
+| `saida/` | certificados gerados |
+| `fontes/` | fontes `.ttf`/`.otf`/`.ttc` importadas |
+| `assinaturas/` | imagem da assinatura |
+| `config_evento.json` | dados do evento (cache local, nunca sai da máquina) |
+| `recentes.json` | último arquivo usado em cada campo |
+
+Desinstalar = apagar a pasta. Backup = copiar a pasta.
+
+---
+
+## Estrutura do projeto
+
+```
+gerador-certificados/
+├── main.py                  # entrada: logging, pastas, erros, exit codes
+├── requirements.txt         # deps de runtime, com o "porquê" de cada uma
+├── requirements-dev.txt     # PyInstaller — só para empacotar
+├── calibrar_eqd.py          # calibra o JSON do modelo EQD no PDF real
+├── .gitignore               # build/, dist/, dados locais, assets gerados
+├── scripts/
+│   ├── build.bat            # build Windows (PyInstaller --onedir)
+│   ├── build.sh             # build Linux/macOS
+│   ├── gerar_icone.py       # gera assets/icone.ico com Pillow
+│   └── instalar_atalho.bat  # atalho no Desktop (vai junto no dist)
+├── assets/
+│   ├── icone.ico            # gerado pelo script, fora do git
+│   └── leia-me_distribuicao.txt  # LEIA-ME que vai no dist
+├── src/
+│   ├── armazenamento.py     # caminhos graváveis + migração (camada 0)
+│   ├── dados.py             # leitura/limpeza/validação da planilha
+│   ├── templates.py         # modelos, metadados v1/v2, fontes, preview
+│   ├── gerador.py           # escrita dos PDFs, lote, união, progresso
+│   ├── exemplo.py           # modelo de exemplo do 1º uso + texto da ajuda
+│   └── gui.py               # interface Tkinter (2 abas)
+├── tests/
+│   └── smoke_test.py        # 8 etapas, stdlib-only, exit 0/1
+├── templates_backup_migrado/  # modelo EQD + LEIA-ME do formato JSON
+│   ├── Certificado eqd.pdf
+│   ├── Certificado eqd.json
+│   └── LEIA-ME.md           # documentação do formato dos metadados
+├── saida/                   # pasta de saída (dev mode)
+└── dist/                    # saída do build (fora do git)
+```
+
+---
+
+## Limitações conhecidas e roadmap
+
+Listar limitações com clareza faz parte do projeto:
+
+- Modelos de **página única** — páginas extras são ignoradas com aviso.
+- O modelo PDF **não é redesenhado**: os certificados são cópias com texto
+  por cima (e máscara). Mudar o desenho exige editar o PDF de origem.
+- Sem envio de e-mail, QR code ou assinatura criptográfica — o e-mail é
+  apenas uma coluna usada para deduplicação, e a assinatura é uma imagem.
+- A planilha é lida inteira na memória; dezenas de milhares de linhas podem
+  ficar lentas.
+- Não há CI configurado (o smoke test já roda com exit code pronto para
+  GitHub Actions).
+
+Possíveis passos seguintes: workflow de CI rodando `python -m
+tests.smoke_test`, botão de união em PDF único na GUI, envio por e-mail e
+numeração/QR de validação.
+
+---
 
 ## Licença
 
-Este projeto ainda não tem licença definida. Adote uma antes de distribuir:
-a escolha mais comum para ferramentas internas é a MIT, que permite uso,
-modificação e redistribuição com atribuição.
-
-Até a licença ser escolhida, trate o código como uso interno.
+Este projeto ainda não tem licença definida. Até lá, trate o código como
+uso interno. Para distribuição, a MIT é a escolha mais comum para ferramentas
+deste tipo.
