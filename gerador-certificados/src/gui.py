@@ -4,7 +4,7 @@ Interface gráfica em Tkinter do gerador de certificados.
 
 Organização da janela
 ---------------------
-    Notebook com duas abas:
+    Notebook com três abas:
         1. "Gerar Certificados" — o fluxo do dia a dia: escolher a planilha,
            filtrar a palestra, preencher os dados do evento e gerar.
            A aba tém quatro blocos:
@@ -18,7 +18,10 @@ Organização da janela
                   palestra: nome, data, carga, projeto, cidade, emissão,
                   coordenador. Persistido em config_evento.json.
                D. "4. Geração" — pré-visualização, GERAR TODOS e pasta.
-        2. "Editar Template" — ajuste fino dos campos/blocos do modelo, com
+        2. "Importar modelo" — PDF com marcadores "[...]" vira modelo: um
+           seletor de campo por marcador, JSON v2 salvo automaticamente
+           (ver `src/gui_importar.py`).
+        3. "Editar Template" — ajuste fino dos campos/blocos do modelo, com
            pré-visualização. Suporta schema v1 (campos) e v2 (blocos).
 
 Filosofia de threading
@@ -108,6 +111,7 @@ from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 from typing import Any
 
 from . import armazenamento, dados, exemplo, gerador, templates
+from .gui_importar import AbaImportarModelo
 from .dados import COLUNAS_PALESTRA_CANDIDATAS, PALESTRA_UNICA, Participante
 from .templates import Modelo
 
@@ -1071,10 +1075,23 @@ class Aplicacao(tk.Tk):
 
         abas = ttk.Notebook(container)
         abas.grid(row=1, column=0, sticky="nsew")
+        self._abas = abas
 
         aba_gerar = ttk.Frame(abas, padding=10)
         aba_editar = ttk.Frame(abas, padding=10)
+        self._aba_gerar = aba_gerar
+        self._aba_editar = aba_editar
+        # Aba "Importar modelo": PDF com marcadores [..] vira modelo sem
+        # calibração manual (ver src/gui_importar.py e src/marcadores.py).
+        self._aba_importar = AbaImportarModelo(
+            abas,
+            ao_modelo_salvo=self._ao_modelo_importado,
+            ao_sem_marcadores=self._ao_modelo_sem_marcadores,
+            registrar=lambda mensagem, nivel="info": self._log(mensagem, nivel=nivel),
+            ao_usar=self._usar_modelo_importado,
+        )
         abas.add(aba_gerar, text="Gerar Certificados")
+        abas.add(self._aba_importar, text="Importar modelo")
         abas.add(aba_editar, text="Editar Template")
 
         self._criar_bloco_dados(aba_gerar)      # A — Fonte de dados
@@ -2128,101 +2145,36 @@ class Aplicacao(tk.Tk):
     # ------------------------------------------------------------------
     def _importar_modelo(self) -> None:
         """
-        Importa um modelo em PDF de qualquer lugar do computador.
+        Importa um modelo em PDF: abre a aba "Importar modelo" e pede o arquivo.
 
-        O arquivo é COPIADO para a pasta de modelos do usuário, e não apenas
-        referenciado: um PDF que o operador apaga ou move não pode quebrar o
-        programa depois, e a referência por caminho absoluto não sobrevive à
-        reinstalação do programa.
-
-        Se houver um JSON de mesmo nome ao lado do PDF na pasta de origem, ele
-        vem junto — é onde estão as posições dos campos, e sem ele o modelo
-        entra com a distribuição automática.
-
-        Ao final, o modelo recém-importado é o selecionado: importar e já
-        querer usar é o caminho normal.
+        O PDF (e um JSON de mesmo nome ao lado dele, se houver) é COPIADO para
+        a pasta de modelos do usuário. Se o PDF tiver marcadores "[...]", a
+        aba monta o modelo sozinha; se não tiver, o editor manual abre.
         """
-        origem = filedialog.askopenfilename(
-            title="Importar modelo de certificado",
-            filetypes=TIPOS_MODELO,
-        )
-        if not origem:
-            return
+        self._abas.select(self._aba_importar)
+        self._aba_importar.escolher_pdf()
 
-        caminho_origem = Path(origem)
-
-        try:
-            pasta_modelos = armazenamento.obter_pasta_modelos()
-        except OSError as erro:
-            messagebox.showerror(
-                "Não foi possível importar o modelo",
-                _mensagem_de_erro(erro, "Falha ao acessar a pasta de modelos."),
-            )
-            return
-
-        destino = pasta_modelos / caminho_origem.name
-        # Importar de novo o arquivo que já está na pasta de modelos não é
-        # erro: é só uma seleção. Sem esta checagem, o `shutil.copy2` levanta
-        # `SameFileError` ao copiar um arquivo para cima dele mesmo.
-        mesmo_arquivo = destino.exists() and destino.resolve() == caminho_origem.resolve()
-
-        if destino.exists() and not mesmo_arquivo:
-            substituir = messagebox.askyesno(
-                "Modelo já existe",
-                f"Já existe um modelo chamado '{destino.name}' na pasta de modelos.\n\n"
-                "Substituir pelo arquivo escolhido?",
-            )
-            if not substituir:
-                return
-
-        if not mesmo_arquivo:
-            try:
-                shutil.copy2(caminho_origem, destino)
-            except OSError as erro:
-                messagebox.showerror(
-                    "Não foi possível importar o modelo",
-                    _mensagem_de_erro(erro, "Falha ao copiar o arquivo."),
-                )
-                return
-
-        # O JSON de metadados é irmão do PDF e tem o mesmo nome-base.
-        caminho_json = caminho_origem.with_suffix(".json")
-        copiou_json = False
-        if caminho_json.is_file():
-            destino_json = pasta_modelos / caminho_json.name
-            if destino_json.resolve() != caminho_json.resolve():
-                try:
-                    shutil.copy2(caminho_json, destino_json)
-                    copiou_json = True
-                except OSError as erro:
-                    self._log(
-                        f"Não foi possível copiar '{caminho_json.name}': {erro}",
-                        nivel="aviso",
-                    )
-
-        armazenamento.registrar_caminho_recente(TIPO_RECENTE_MODELO, destino)
-        self._log(f"Modelo importado: {destino.name}.", nivel="sucesso")
-        if copiou_json:
-            self._log(f"Metadados importados: {caminho_json.name}.")
-
-        # Recarrega a lista e deixa o modelo novo selecionado nos dois seletores.
-        self._var_modelo.set(destino.name)
-        self._var_modelo_edicao.set(destino.name)
+    def _selecionar_modelo(self, nome: str) -> None:
+        """Seleciona `nome` nos seletores das duas abas e recarrega a lista."""
+        self._var_modelo.set(nome)
+        self._var_modelo_edicao.set(nome)
         self._recarregar_modelos()
 
-        if mesmo_arquivo:
-            messagebox.showinfo(
-                "Modelo selecionado",
-                f"'{destino.name}' já estava na pasta de modelos.\n\n"
-                f"Ele foi selecionado e a miniatura foi atualizada.",
-            )
-            return
+    def _ao_modelo_importado(self, nome: str) -> None:
+        """Callback da aba de importação: JSON salvo, modelo pronto para uso."""
+        self._selecionar_modelo(nome)
 
-        messagebox.showinfo(
-            "Modelo importado",
-            f"'{destino.name}' foi importado.\n\n"
-            f"Ele já está selecionado e a miniatura foi atualizada.\n\n"
-            f"Os modelos ficam em:\n{destino.parent}",
+    def _usar_modelo_importado(self, nome: str) -> None:
+        """Botão "Usar este modelo na geração": seleciona e volta à aba de geração."""
+        self._selecionar_modelo(nome)
+        self._abas.select(self._aba_gerar)
+
+    def _ao_modelo_sem_marcadores(self, nome: str) -> None:
+        """PDF sem marcadores: abre o editor manual com o modelo selecionado."""
+        self._selecionar_modelo(nome)
+        self._abas.select(self._aba_editar)
+        self._log(
+            f"'{nome}' não tem marcadores [..]: posicione os campos no editor.", nivel="aviso"
         )
 
     def _recarregar_modelos(self) -> None:
