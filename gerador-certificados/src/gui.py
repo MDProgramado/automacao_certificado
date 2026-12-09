@@ -117,6 +117,7 @@ from .gui_importar import AbaImportarModelo
 from .gui_revisao import JanelaRevisao
 from .dados import COLUNAS_PALESTRA_CANDIDATAS, PALESTRA_UNICA, Participante
 from .templates import Modelo
+from .trava_pdf import TRAVA_PDF
 
 # ---------------------------------------------------------------------------
 # Constantes
@@ -1945,7 +1946,7 @@ class Aplicacao(tk.Tk):
     # ------------------------------------------------------------------
     # Threads
     # ------------------------------------------------------------------
-    def _iniciar_thread(self, alvo: Callable[[], None], nome: str) -> None:
+    def _iniciar_thread(self, alvo: Callable[[], None], nome: str, trava_pdf: bool = True) -> None:
         """
         Inicia um trabalho em segundo plano.
 
@@ -1955,12 +1956,19 @@ class Aplicacao(tk.Tk):
         Args:
             alvo: Função sem argumentos a executar na thread.
             nome: Nome da thread, útil em depuração.
+            trava_pdf: Segura `TRAVA_PDF` durante todo o trabalho (o PyMuPDF
+                não aceita duas threads). False para quem não usa PDF e para
+                a geração em lote, que segura a trava por certificado.
         """
 
         def envolvido() -> None:
             """Executa o alvo convertendo falhas em mensagens de erro."""
             try:
-                alvo()
+                if trava_pdf:
+                    with TRAVA_PDF:
+                        alvo()
+                else:
+                    alvo()
             except Exception as erro:  # noqa: BLE001
                 self.fila_eventos.put(
                     ("erro", _mensagem_de_erro(erro, "Ocorreu um erro inesperado."))
@@ -1992,7 +2000,7 @@ class Aplicacao(tk.Tk):
         self._botao_selecionar_csv.configure(state="disabled")
 
         self._iniciar_thread(
-            lambda: self._worker_carregar_planilha(Path(caminho)), "carregar-planilha"
+            lambda: self._worker_carregar_planilha(Path(caminho)), "carregar-planilha", trava_pdf=False
         )
 
     def _worker_carregar_planilha(self, caminho: Path) -> None:
@@ -2213,7 +2221,9 @@ class Aplicacao(tk.Tk):
     def _recarregar_modelos(self) -> None:
         """Repopula os seletores de modelo das duas abas."""
         try:
-            nomes = templates.listar_modelos()
+            # Pode criar o modelo de exemplo (PyMuPDF) com outra tarefa rodando.
+            with TRAVA_PDF:
+                nomes = templates.listar_modelos()
         except Exception as erro:  # noqa: BLE001
             messagebox.showerror(
                 "Erro ao listar modelos",
@@ -2665,6 +2675,7 @@ class Aplicacao(tk.Tk):
         self._iniciar_thread(
             lambda: self._worker_gerar(participantes, modelo_para_gerar, config),
             "gerar-certificados",
+            trava_pdf=False,  # o gerador segura a trava por certificado
         )
 
     def otimizar_modelo(self) -> None:
@@ -2742,8 +2753,10 @@ class Aplicacao(tk.Tk):
                 config,
                 callback_progresso=self._notificar_progresso,
             )
-        except CancelarGeracao:
-            self.fila_eventos.put(("cancelado", self._gerados))
+        except CancelarGeracao as sinal:
+            # O que saiu antes do cancelamento também pode ser enviado.
+            parcial = getattr(sinal, "resultado_parcial", None)
+            self.fila_eventos.put(("cancelado", self._gerados, parcial))
             return
         except Exception as erro:  # noqa: BLE001 - vira mensagem na interface
             self.fila_eventos.put(
@@ -4660,9 +4673,10 @@ class Aplicacao(tk.Tk):
             return
 
         try:
-            rect = templates.detectar_retangulo_paragrafo(
-                modelo, trecho_inicio=inicio, trecho_fim=fim
-            )
+            with TRAVA_PDF:
+                rect = templates.detectar_retangulo_paragrafo(
+                    modelo, trecho_inicio=inicio, trecho_fim=fim
+                )
         except Exception as err:  # noqa: BLE001
             messagebox.showerror("Erro na detecção", str(err))
             return
@@ -5093,7 +5107,7 @@ class Aplicacao(tk.Tk):
             self._ao_concluir_geracao(evento[1])
 
         elif tipo == "cancelado":
-            self._ao_cancelar_geracao(evento[1])
+            self._ao_cancelar_geracao(evento[1], evento[2] if len(evento) > 2 else None)
 
         elif tipo == "otimizado":
             self._ao_otimizar_modelo(evento[1], evento[2])
@@ -5218,12 +5232,16 @@ class Aplicacao(tk.Tk):
         self._aba_envio.definir_execucao(Path(resultado.pasta), itens)
         self._log("Para mandar os certificados por e-mail, use a aba 'Enviar por e-mail'.")
 
-    def _ao_cancelar_geracao(self, quantidade: int) -> None:
+    def _ao_cancelar_geracao(
+        self, quantidade: int, parcial: gerador.ResultadoGeracao | None = None
+    ) -> None:
         """
         Trata o cancelamento pedido pelo usuário.
 
         Args:
             quantidade: Certificados que saíram antes da interrupção.
+            parcial: O que foi gerado até ali; vira o lote da aba de envio
+                (com `lista_envio.csv`), como um lote completo.
         """
         self._gerando = False
         self._atualizar_estado_da_interface()
@@ -5232,6 +5250,9 @@ class Aplicacao(tk.Tk):
             f"Geração cancelada; {quantidade} certificado(s) foram gerados.",
             nivel="aviso",
         )
+        if parcial is not None and parcial.pasta:
+            self._ultima_pasta_execucao = Path(parcial.pasta)
+            self._preparar_envio(parcial)
         self._encerrar_se_pendente()
 
     def _ao_ocorrer_erro(self, mensagem: str) -> None:

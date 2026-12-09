@@ -22,11 +22,18 @@ Segurança do lote
     - `send_log.csv` na pasta da execução: e-mail, arquivo, status, id da
       mensagem, horário. Gravado linha a linha; rodar de novo PULA quem já
       tem status "enviado".
-    - Pausa entre envios; nova tentativa com espera crescente em 429/5xx;
-      cancelamento limpo entre um envio e outro (e durante as esperas).
-    - Contagem diária (todas as execuções): o lote para sozinho ao chegar
-      ao limite seguro (400; o Gmail aceita ~500/dia numa conta comum) e o
-      resto continua no dia seguinte pelo log.
+    - Pausa entre envios; cancelamento limpo entre um envio e outro (e
+      durante as esperas).
+    - Nova tentativa automática SÓ quando o Gmail certamente recusou o
+      pedido (429, 403 de ritmo, servidor não encontrado, conexão recusada).
+      Um 5xx, um tempo esgotado ou uma conexão caída no meio deixam o
+      e-mail "incerto": ele pode ter saído. Não é reenviado sozinho (nem na
+      retomada); o operador confere a pasta "Enviados" e decide.
+    - Contagem das últimas 24 horas (todas as execuções), como o Gmail
+      conta: o lote para sozinho ao chegar ao limite seguro (400; o Gmail
+      aceita ~500 numa conta comum) e diz a partir de quando volta a caber.
+      Se o próprio Gmail avisar que a conta chegou ao limite, o lote também
+      para, sem marcar ninguém como erro.
 
 As bibliotecas do Google são importadas só quando usadas: o resto do
 programa abre mesmo sem elas.
@@ -36,17 +43,20 @@ from __future__ import annotations
 
 import base64
 import csv
+import email.utils
+import http.client
 import io
 import json
 import os
 import random
 import re
 import shutil
+import socket
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
@@ -59,23 +69,30 @@ SUBPASTA_ENVIO = "envio"
 ARQUIVO_CREDENCIAIS = "credentials.json"
 ARQUIVO_TOKEN = "token_gmail.json"
 ARQUIVO_PREFERENCIAS = "preferencias_envio.json"
-ARQUIVO_CONTAGEM = "envios_por_dia.json"
+# Horários dos envios das últimas 24 h (substitui o antigo envios_por_dia.json).
+ARQUIVO_CONTAGEM = "envios_recentes.json"
 ARQUIVO_LOG = "send_log.csv"
 ARQUIVO_LISTA = "lista_envio.csv"
 
 SERVICO_KEYRING = "GeradorCertificados"
 USUARIO_KEYRING = "gmail-token"
 
+# Limites em 24 horas CORRIDAS (não por dia do calendário), como o Gmail conta.
 LIMITE_GMAIL_DIA = 500
 LIMITE_SEGURO_DIA = 400
+JANELA_LIMITE = timedelta(hours=24)
 PAUSA_PADRAO = 1.0
 TENTATIVAS = 5
+# O Gmail pediu para esperar mais que isto (s): é o limite da conta, não um
+# pico de ritmo — o lote para em vez de ficar esperando.
+ESPERA_MAXIMA_REPETIR = 60.0
 # send_log.csv preso (aberto no Excel): tentativas e espera entre elas (s).
 TENTATIVAS_LOG = 10
 ESPERA_LOG = 3.0
 
 STATUS_ENVIADO = "enviado"
 STATUS_ERRO = "erro"
+STATUS_INCERTO = "incerto"
 STATUS_SEM_EMAIL = "sem e-mail"
 
 COLUNAS_LOG = ("email", "arquivo", "status", "id_mensagem", "horario")
@@ -96,7 +113,24 @@ class ErroEnvio(RuntimeError):
 
 
 class LimiteDiarioAtingido(ErroEnvio):
-    """O limite seguro de envios do dia foi alcançado."""
+    """
+    O Gmail recusou o envio porque a conta chegou ao limite dela.
+
+    Atributos:
+        libera_em: Quando o Gmail disse que volta a aceitar (hora local), se disse.
+    """
+
+    def __init__(self, mensagem: str, libera_em: datetime | None = None) -> None:
+        super().__init__(mensagem)
+        self.libera_em = libera_em
+
+
+class EnvioIncerto(ErroEnvio):
+    """
+    O pedido pode ter chegado ao Gmail, mas a confirmação não voltou (5xx,
+    tempo esgotado, conexão caída). Repetir sozinho poderia mandar o mesmo
+    e-mail duas vezes.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -544,41 +578,101 @@ def _anotar_log_insistindo(pasta: Path, item: ItemEnvio, status: str, id_mensage
             time.sleep(ESPERA_LOG)
 
 
-def pendentes(itens: list[ItemEnvio], pasta: str | Path) -> list[ItemEnvio]:
-    """Itens com e-mail que ainda não constam como enviados."""
+def _chave(item: ItemEnvio) -> tuple[str, str]:
+    return (item.email, item.arquivo.name)
+
+
+def incertos(itens: list[ItemEnvio], pasta: str | Path) -> list[ItemEnvio]:
+    """
+    Itens cujo ÚLTIMO registro no log é "incerto" (e nunca "enviado").
+
+    São e-mails que podem ter saído sem confirmação do Gmail: ficam fora da
+    retomada automática até o operador conferir e pedir para reenviar.
+    """
+    linhas = ler_log(pasta)
+    feitos = {
+        ((linha.get("email") or "").lower(), linha.get("arquivo") or "")
+        for linha in linhas
+        if linha.get("status") == STATUS_ENVIADO
+    }
+    ultimo: dict[tuple[str, str], str] = {}
+    for linha in linhas:
+        ultimo[((linha.get("email") or "").lower(), linha.get("arquivo") or "")] = linha.get("status") or ""
+    return [
+        item
+        for item in itens
+        if item.email and _chave(item) not in feitos and ultimo.get(_chave(item), "").startswith(STATUS_INCERTO)
+    ]
+
+
+def pendentes(itens: list[ItemEnvio], pasta: str | Path, incluir_incertos: bool = False) -> list[ItemEnvio]:
+    """
+    Itens com e-mail que ainda não constam como enviados.
+
+    Args:
+        incluir_incertos: Inclui os "incertos" (ver `incertos`). Sem isso,
+            eles ficam de fora: reenviar pode duplicar o e-mail.
+    """
     feitos = ja_enviados(pasta)
-    return [item for item in itens if item.email and (item.email, item.arquivo.name) not in feitos]
+    duvidosos = set() if incluir_incertos else {_chave(item) for item in incertos(itens, pasta)}
+    return [
+        item for item in itens
+        if item.email and _chave(item) not in feitos and _chave(item) not in duvidosos
+    ]
 
 
 # ---------------------------------------------------------------------------
-# Contagem diária (todas as execuções)
+# Contagem das últimas 24 horas (todas as execuções)
 # ---------------------------------------------------------------------------
-def _ler_contagem() -> dict[str, int]:
-    """`{"AAAA-MM-DD": envios}`, ignorando entradas que não são números."""
-    contagem = _ler_json(pasta_envio() / ARQUIVO_CONTAGEM, {})
-    if not isinstance(contagem, dict):
-        return {}
-    limpa: dict[str, int] = {}
-    for chave, valor in contagem.items():
+def _ler_envios(agora: datetime) -> list[datetime]:
+    """
+    Horários (locais) dos envios dentro da janela de 24 h, do mais antigo
+    ao mais novo. Entradas ilegíveis são ignoradas. Horários um pouco "no
+    futuro" (relógio acertado para trás depois) continuam contando, por
+    segurança; mais de 24 h no futuro é relógio errado e não trava o envio.
+    """
+    bruto = _ler_json(pasta_envio() / ARQUIVO_CONTAGEM, [])
+    if not isinstance(bruto, list):
+        return []
+    inicio, fim = agora - JANELA_LIMITE, agora + JANELA_LIMITE
+    horarios = []
+    for valor in bruto:
         try:
-            limpa[str(chave)] = int(valor)
-        except (TypeError, ValueError):
+            horario = datetime.fromisoformat(str(valor))
+        except ValueError:
             continue
-    return limpa
+        if horario.tzinfo is not None:
+            horario = horario.astimezone().replace(tzinfo=None)
+        if inicio < horario <= fim:
+            horarios.append(horario)
+    return sorted(horarios)
 
 
-def envios_hoje(hoje: date | None = None) -> int:
-    return _ler_contagem().get((hoje or date.today()).isoformat(), 0)
+def envios_24h(agora: datetime | None = None) -> int:
+    """Envios nas últimas 24 horas, somando todas as execuções."""
+    return len(_ler_envios(agora or datetime.now()))
 
 
-def _somar_envio(hoje: date) -> int:
-    caminho = pasta_envio() / ARQUIVO_CONTAGEM
-    chave = hoje.isoformat()
-    # Guarda só os últimos dias: o arquivo não cresce para sempre.
-    contagem = {k: v for k, v in _ler_contagem().items() if k >= (hoje.replace(day=1).isoformat())}
-    contagem[chave] = contagem.get(chave, 0) + 1
-    _gravar_json(caminho, contagem)
-    return contagem[chave]
+def libera_em(limite: int = LIMITE_SEGURO_DIA, agora: datetime | None = None) -> datetime | None:
+    """
+    Quando volta a caber um envio dentro de `limite` (None se já cabe).
+
+    É o momento em que envios antigos suficientes saem da janela de 24 h.
+    """
+    horarios = _ler_envios(agora or datetime.now())
+    excesso = len(horarios) - limite
+    if excesso < 0:
+        return None
+    return horarios[excesso] + JANELA_LIMITE
+
+
+def _registrar_envio(agora: datetime) -> int:
+    """Anota um envio agora. Guarda só a janela de 24 h: o arquivo não cresce."""
+    horarios = _ler_envios(agora)
+    horarios.append(agora)
+    horarios.sort()
+    _gravar_json(pasta_envio() / ARQUIVO_CONTAGEM, [h.isoformat(timespec="seconds") for h in horarios])
+    return len(horarios)
 
 
 # ---------------------------------------------------------------------------
@@ -593,11 +687,89 @@ def _status_http(erro: BaseException) -> int | None:
         return None
 
 
-def _deve_tentar_de_novo(erro: BaseException) -> bool:
+# Motivos ("reason") que a API do Google usa para "devagar, tente de novo"
+# e para "a cota acabou".
+_MOTIVOS_RITMO = {"rateLimitExceeded", "userRateLimitExceeded", "concurrentLimitExceeded"}
+_MOTIVOS_COTA = {"dailyLimitExceeded", "dailyLimitExceededUnreg", "quotaExceeded"}
+_TEXTO_COTA = re.compile(r"(sending|daily)\b.{0,30}\b(limit|quota)|quota exceeded", re.IGNORECASE)
+_RETRY_AFTER = re.compile(r"retry after (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)", re.IGNORECASE)
+
+REPETIR, LIMITE, INCERTO, FALHA = "repetir", "limite", "incerto", "falha"
+
+
+def _detalhes_http(erro: BaseException) -> tuple[set[str], str]:
+    """Motivos (`errors[].reason`) e mensagem de um `HttpError` da API."""
+    motivos: set[str] = set()
+    detalhes = getattr(erro, "error_details", None)
+    if isinstance(detalhes, list):
+        motivos |= {str(d["reason"]) for d in detalhes if isinstance(d, dict) and d.get("reason")}
+    mensagem = str(getattr(erro, "reason", "") or "")
+    try:
+        corpo = json.loads(getattr(erro, "content", b"") or b"{}")
+        erro_json = corpo.get("error", {}) if isinstance(corpo, dict) else {}
+        if isinstance(erro_json, dict):
+            mensagem = mensagem or str(erro_json.get("message", ""))
+            for item in erro_json.get("errors", []) or []:
+                if isinstance(item, dict) and item.get("reason"):
+                    motivos.add(str(item["reason"]))
+    except (TypeError, ValueError, AttributeError):
+        pass
+    return motivos, mensagem
+
+
+def _liberado_em(erro: BaseException, agora: datetime | None = None) -> datetime | None:
+    """Quando o Gmail disse para tentar de novo (cabeçalho Retry-After ou "Retry after <data>")."""
+    agora = agora or datetime.now()
+    resposta = getattr(erro, "resp", None)
+    cabecalho = resposta.get("retry-after") if hasattr(resposta, "get") else None
+    if cabecalho:
+        texto = str(cabecalho).strip()
+        if texto.isdigit():
+            return agora + timedelta(seconds=int(texto))
+        try:
+            data = email.utils.parsedate_to_datetime(texto)
+            return data.astimezone().replace(tzinfo=None)
+        except (TypeError, ValueError):
+            pass
+    achado = _RETRY_AFTER.search(_detalhes_http(erro)[1])
+    if achado:
+        data = datetime.fromisoformat(achado.group(1).replace("Z", "+00:00"))
+        return data.astimezone().replace(tzinfo=None)
+    return None
+
+
+def classificar_erro(erro: BaseException, agora: datetime | None = None) -> str:
+    """
+    O que fazer depois de uma falha no envio.
+
+    Returns:
+        REPETIR: O Gmail certamente recusou o pedido (429, 403 de ritmo, sem
+            DNS, conexão recusada): esperar e tentar de novo não duplica.
+        LIMITE: A conta chegou ao limite de envios: parar o lote.
+        INCERTO: O pedido pode ter sido aceito sem a resposta voltar (5xx,
+            tempo esgotado, conexão caída no meio): não repetir sozinho.
+        FALHA: Recusa definitiva deste e-mail (4xx comum, anexo ilegível...).
+    """
     status = _status_http(erro)
     if status is not None:
-        return status == 429 or 500 <= status < 600
-    return isinstance(erro, (TimeoutError, ConnectionError, OSError))
+        motivos, mensagem = _detalhes_http(erro)
+        if motivos & _MOTIVOS_COTA or _TEXTO_COTA.search(mensagem):
+            return LIMITE
+        if status == 429 or (status == 403 and motivos & _MOTIVOS_RITMO):
+            liberado = _liberado_em(erro, agora)
+            agora = agora or datetime.now()
+            if liberado is not None and (liberado - agora).total_seconds() > ESPERA_MAXIMA_REPETIR:
+                return LIMITE
+            return REPETIR
+        if status >= 500:
+            return INCERTO
+        return FALHA
+    # Falhas de rede: só as que acontecem ANTES de o pedido sair são seguras.
+    if type(erro).__name__ == "ServerNotFoundError" or isinstance(erro, (ConnectionRefusedError, socket.gaierror)):
+        return REPETIR
+    if isinstance(erro, (OSError, http.client.HTTPException)):  # inclui timeout e conexão caída
+        return INCERTO
+    return FALHA
 
 
 def enviar_mensagem(
@@ -609,7 +781,7 @@ def enviar_mensagem(
     ao_esperar: Callable[[int, float, BaseException], None] | None = None,
 ) -> str:
     """
-    Envia uma mensagem, com novas tentativas em 429/5xx e falhas de rede.
+    Envia uma mensagem; tenta de novo só quando o Gmail certamente recusou.
 
     Args:
         esperar: Dorme `n` segundos; devolve True se pediram para cancelar.
@@ -619,7 +791,9 @@ def enviar_mensagem(
 
     Raises:
         InterruptedError: Cancelado durante uma espera.
-        Exception: O erro da API, se não for temporário ou esgotar as tentativas.
+        LimiteDiarioAtingido: A conta chegou ao limite de envios.
+        EnvioIncerto: Sem confirmação; o e-mail pode ter saído.
+        Exception: O erro da API, se for definitivo ou esgotar as tentativas.
     """
     corpo = corpo_da_api(mensagem)
     for tentativa in range(1, tentativas + 1):
@@ -627,9 +801,22 @@ def enviar_mensagem(
             resposta = servico.users().messages().send(userId="me", body=corpo).execute()
             return str(resposta.get("id", ""))
         except Exception as erro:  # noqa: BLE001
-            if tentativa == tentativas or not _deve_tentar_de_novo(erro):
+            tipo = classificar_erro(erro)
+            if tipo == LIMITE:
+                raise LimiteDiarioAtingido(
+                    f"O Gmail recusou o envio: a conta chegou ao limite de e-mails ({descrever_erro(erro)}).",
+                    libera_em=_liberado_em(erro),
+                ) from erro
+            if tipo == INCERTO:
+                raise EnvioIncerto(
+                    f"Sem confirmação do Gmail ({descrever_erro(erro)}): o e-mail PODE ter saído."
+                ) from erro
+            if tipo != REPETIR or tentativa == tentativas:
                 raise
             espera = min(60.0, 2.0 ** tentativa) + random.uniform(0, 1)
+            liberado = _liberado_em(erro)
+            if liberado is not None:
+                espera = max(espera, min(ESPERA_MAXIMA_REPETIR, (liberado - datetime.now()).total_seconds()))
             if ao_esperar is not None:
                 ao_esperar(tentativa, espera, erro)
             if esperar(espera):
@@ -649,12 +836,26 @@ def descrever_erro(erro: BaseException) -> str:
 
 @dataclass
 class ResumoEnvio:
+    """
+    Resultado de `enviar_lote`.
+
+    Atributos:
+        incertos: Desta vez, sem confirmação do Gmail (podem ter saído).
+        incertos_de_fora: Incertos de tentativas anteriores deixados de fora.
+        limite_gmail: O limite veio do próprio Gmail (e não do limite seguro).
+        libera_em: Quando volta a caber envio (hora local), se conhecido.
+    """
+
     enviados: int = 0
     erros: list[tuple[ItemEnvio, str]] = field(default_factory=list)
+    incertos: list[tuple[ItemEnvio, str]] = field(default_factory=list)
     pulados: int = 0
     sem_email: int = 0
+    incertos_de_fora: int = 0
     cancelado: bool = False
     limite_atingido: bool = False
+    limite_gmail: bool = False
+    libera_em: datetime | None = None
     restantes: int = 0
 
 
@@ -671,17 +872,21 @@ def enviar_lote(
     progresso: Callable[[int, int, ItemEnvio, str], None] | None = None,
     esperar: Callable[[float], bool] | None = None,
     agora: Callable[[], datetime] = datetime.now,
+    reenviar_incertos: bool = False,
 ) -> ResumoEnvio:
     """
     Envia um e-mail por item e anota cada resultado no `send_log.csv`.
 
     Quem já consta como enviado no log é pulado; quem não tem e-mail também
-    (sem linha no log). Para ao cancelar ou ao atingir `limite_diario`
-    envios no dia (somando execuções anteriores).
+    (sem linha no log). Para ao cancelar, ao atingir `limite_diario` envios
+    nas últimas 24 horas (somando execuções anteriores) ou quando o Gmail
+    avisa que a conta chegou ao limite.
 
     Args:
         progresso: `(feitos, total_pendentes, item, status)` após cada item.
         esperar: Dorme e diz se foi cancelado (padrão: `cancelar.wait`).
+        reenviar_incertos: Inclui os "incertos" de tentativas anteriores
+            (o operador conferiu a pasta "Enviados" do Gmail).
     """
     pasta = Path(pasta_log)
     pasta.mkdir(parents=True, exist_ok=True)
@@ -704,16 +909,20 @@ def enviar_lote(
 
     resumo = ResumoEnvio()
     resumo.sem_email = sum(1 for item in itens if not item.email)
-    fila = pendentes(itens, pasta)
-    resumo.pulados = len([item for item in itens if item.email]) - len(fila)
+    feitos = ja_enviados(pasta)
+    resumo.pulados = sum(1 for item in itens if item.email and _chave(item) in feitos)
+    fila = pendentes(itens, pasta, incluir_incertos=reenviar_incertos)
+    if not reenviar_incertos:
+        resumo.incertos_de_fora = len(incertos(itens, pasta))
 
     for indice, item in enumerate(fila):
         if cancelar.is_set():
             resumo.cancelado = True
             resumo.restantes = len(fila) - indice
             break
-        if envios_hoje(agora().date()) >= limite_diario:
+        if envios_24h(agora()) >= limite_diario:
             resumo.limite_atingido = True
+            resumo.libera_em = libera_em(limite_diario, agora())
             resumo.restantes = len(fila) - indice
             break
         if indice and esperar(pausa):
@@ -728,6 +937,20 @@ def enviar_lote(
             resumo.cancelado = True
             resumo.restantes = len(fila) - indice
             break
+        except LimiteDiarioAtingido as erro:
+            # Recusado pelo limite: não saiu e não é erro deste e-mail — fica
+            # pendente, sem linha no log, para a próxima vez.
+            resumo.limite_atingido = resumo.limite_gmail = True
+            resumo.libera_em = erro.libera_em
+            resumo.restantes = len(fila) - indice
+            break
+        except EnvioIncerto as erro:
+            _anotar_log_insistindo(pasta, item, f"{STATUS_INCERTO}: {erro}", "", agora())
+            _contar_envio(agora())  # pode ter saído: conta, por segurança
+            resumo.incertos.append((item, str(erro)))
+            if progresso:
+                progresso(indice + 1, len(fila), item, STATUS_INCERTO)
+            continue
         except Exception as erro:  # noqa: BLE001 - anota e segue para o próximo
             descricao = descrever_erro(erro)
             _anotar_log_insistindo(pasta, item, f"{STATUS_ERRO}: {descricao}", "", agora())
@@ -737,15 +960,19 @@ def enviar_lote(
             continue
 
         _anotar_log_insistindo(pasta, item, STATUS_ENVIADO, id_mensagem, agora())
-        try:
-            _somar_envio(agora().date())
-        except OSError:
-            pass  # a contagem do dia fica uma abaixo; o log, que evita repetir, está certo
+        _contar_envio(agora())
         resumo.enviados += 1
         if progresso:
             progresso(indice + 1, len(fila), item, STATUS_ENVIADO)
 
     return resumo
+
+
+def _contar_envio(agora: datetime) -> None:
+    try:
+        _registrar_envio(agora)
+    except OSError:
+        pass  # a contagem fica uma abaixo; o log, que evita repetir, está certo
 
 
 def enviar_teste(
@@ -759,7 +986,7 @@ def enviar_teste(
     """
     Envia o certificado de `item` para o PRÓPRIO operador, marcado [TESTE].
 
-    Não entra no send_log.csv nem conta para o lote (conta no limite diário).
+    Não entra no send_log.csv nem conta para o lote (conta no limite de 24 h).
 
     Args:
         cancelar: Interrompe as esperas entre novas tentativas
@@ -769,9 +996,10 @@ def enviar_teste(
         raise ErroEnvio("Informe o seu e-mail para receber o teste.")
     mensagem = montar_mensagem(item, f"[TESTE] {assunto}", corpo, destinatario=meu_email.strip())
     cancelar = cancelar or threading.Event()
-    id_mensagem = enviar_mensagem(servico, mensagem, esperar=cancelar.wait)
     try:
-        _somar_envio(date.today())
-    except OSError:
-        pass  # o teste saiu; só a contagem do dia fica uma abaixo
+        id_mensagem = enviar_mensagem(servico, mensagem, esperar=cancelar.wait)
+    except EnvioIncerto:
+        _contar_envio(datetime.now())  # pode ter saído
+        raise
+    _contar_envio(datetime.now())
     return id_mensagem

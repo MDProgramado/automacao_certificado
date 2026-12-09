@@ -118,6 +118,60 @@ def main() -> int:
     if not log2 or len(log2) != len(lento.enviadas) or len(log2) == len(itens2):
         falhas.append(f"log x enviados: {len(log2)} x {len(lento.enviadas)}")
 
+    # E-mail "incerto" (503): não é repetido; a aba mostra e pergunta antes
+    # de reenviar. Cancelar e "Não" não mandam nada; "Sim" reenvia.
+    pasta3 = _ambiente.PASTA_DADOS / "saida" / "2030-01-03_1000_manual"
+    pasta3.mkdir(parents=True, exist_ok=True)
+    itens3 = []
+    for nome in ("Davi", "Eva", "Fabio"):
+        arquivo = pasta3 / f"certificado_{nome.lower()}.pdf"
+        arquivo.write_bytes(PDF_FALSO)
+        itens3.append(ItemEnvio(nome, f"{nome.lower()}@exemplo.com", "IA", arquivo))
+    aba.definir_execucao(pasta3, itens3)
+    instavel = ServicoFalso(falhas={1: 503})
+    envio.construir_servico = lambda _credenciais: instavel
+    textos: list[tuple[str, str]] = []
+    messagebox.showinfo = messagebox.showwarning = messagebox.showerror = (
+        lambda titulo, texto="", *a, **k: textos.append((titulo, texto))
+    )
+    aba._enviar()
+    esperar_fim()
+    if instavel.chamadas != 3 or instavel.destinatarios() != ["eva@exemplo.com", "fabio@exemplo.com"]:
+        falhas.append(f"503 não pode ser repetido sozinho: {instavel.chamadas} chamadas")
+    if not textos or "INCERTO" not in textos[-1][1] or "davi@exemplo.com" not in textos[-1][1]:
+        falhas.append(f"resumo sem o incerto: {textos[-1:]}")
+    if "1 incerto" not in aba._var_contagem.get() or str(aba._botao_enviar.cget("state")) != "normal":
+        falhas.append(f"contagem/botão com incerto: {aba._var_contagem.get()} {aba._botao_enviar.cget('state')}")
+
+    respostas = [None, False, True]
+    perguntas_incerto: list[str] = []
+    messagebox.askyesnocancel = lambda titulo, texto, **_: perguntas_incerto.append(texto) or respostas.pop(0)
+    confirmado = ServicoFalso()
+    envio.construir_servico = lambda _credenciais: confirmado
+    for _ in range(3):
+        aba._enviar()
+        esperar_fim()
+    if len(perguntas_incerto) != 3 or "Enviados" not in perguntas_incerto[0]:
+        falhas.append(f"pergunta dos incertos: {perguntas_incerto[:1]}")
+    if confirmado.destinatarios() != ["davi@exemplo.com"]:
+        falhas.append(f"reenvio dos incertos: {confirmado.destinatarios()}")
+    if envio.incertos(itens3, pasta3) or "incerto" in aba._var_contagem.get():
+        falhas.append(f"incerto deveria ter sido resolvido: {aba._var_contagem.get()}")
+
+    # Limite atingido: o resumo diz a partir de quando volta a caber.
+    from datetime import datetime, timedelta
+
+    textos.clear()
+    aba._concluir_lote(
+        envio.ResumoEnvio(limite_atingido=True, restantes=3, libera_em=datetime.now() + timedelta(hours=2))
+    )
+    if not textos or "24 horas" not in textos[-1][1] or " às " not in textos[-1][1]:
+        falhas.append(f"resumo do limite: {textos[-1:]}")
+    textos.clear()
+    aba._concluir_lote(envio.ResumoEnvio(limite_atingido=True, limite_gmail=True, restantes=2))
+    if not textos or "O Gmail recusou" not in textos[-1][1]:
+        falhas.append(f"resumo do limite do Gmail: {textos[-1:]}")
+
     raiz.destroy()
     for falha in falhas:
         print("FALHA:", falha)

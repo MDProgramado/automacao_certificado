@@ -9,6 +9,25 @@ from src import dados
 from src.dados import PALESTRA_UNICA, Participante
 
 
+class TestColunaDeEmailVazia(unittest.TestCase):
+    def test_ninguem_preencheu_o_email(self) -> None:
+        # A coluna existe mas está toda vazia: antes a planilha era recusada
+        # com "não foi possível identificar a coluna de e-mail".
+        caminho = _ambiente.escrever_csv(
+            "email_vazio.csv", "Nome completo,E-mail,Presença", ["Ana Teste,,Sim", "Beto Teste,,Sim"]
+        )
+        tratado = dados.tratar_dados(dados.carregar_csv(caminho), manter_sem_email=True)
+        participantes = [Participante.from_row(linha) for _, linha in tratado.iterrows()]
+        self.assertEqual([(p.nome, p.email) for p in participantes], [("Ana Teste", ""), ("Beto Teste", "")])
+        # Sem manter quem não tem e-mail, sobra ninguém (e não um erro de coluna).
+        self.assertEqual(len(dados.tratar_dados(dados.carregar_csv(caminho))), 0)
+
+    def test_sem_coluna_de_email_continua_erro(self) -> None:
+        caminho = _ambiente.escrever_csv("sem_email.csv", "Nome completo,Cidade", ["Ana Teste,Recife"])
+        with self.assertRaises(KeyError):
+            dados.tratar_dados(dados.carregar_csv(caminho), manter_sem_email=True)
+
+
 class TestPalestraDoParticipante(unittest.TestCase):
     def test_planilha_com_duas_palestras(self) -> None:
         caminho = _ambiente.escrever_csv(
