@@ -83,6 +83,41 @@ def main() -> int:
     if str(aba._botao_enviar.cget("state")) != "disabled" or "0 pendente" not in aba._var_contagem.get():
         falhas.append(f"depois do lote: {aba._var_contagem.get()}")
 
+    # Fechar a janela no meio do lote: espera o e-mail em andamento ser
+    # anotado no log e só então chama o fechamento (sem caixa de diálogo).
+    pasta2 = _ambiente.PASTA_DADOS / "saida" / "2030-01-02_1000_manual"
+    pasta2.mkdir(parents=True, exist_ok=True)
+    itens2 = []
+    for indice in range(5):
+        arquivo = pasta2 / f"certificado_pessoa{indice}.pdf"
+        arquivo.write_bytes(PDF_FALSO)
+        itens2.append(ItemEnvio(f"Pessoa {indice}", f"p{indice}@exemplo.com", "IA", arquivo))
+    aba.definir_execucao(pasta2, itens2)
+    lento = ServicoFalso()
+    execute_original = lento.execute
+    lento.execute = lambda: (time.sleep(0.3), execute_original())[1]
+    envio.construir_servico = lambda _credenciais: lento
+    dialogos: list[str] = []
+    messagebox.showinfo = messagebox.showwarning = messagebox.showerror = (
+        lambda titulo, *a, **k: dialogos.append(titulo)
+    )
+    fechou: list[bool] = []
+    aba._enviar()
+    limite = time.time() + 5
+    while not lento.enviadas and time.time() < limite:
+        raiz.update()
+        time.sleep(0.02)
+    if not aba.encerrar(lambda: fechou.append(not aba.ocupada)):
+        falhas.append("encerrar deveria esperar o envio em andamento")
+    esperar_fim()
+    if fechou != [True]:
+        falhas.append(f"callback de fechamento: {fechou}")
+    if dialogos:
+        falhas.append(f"fechando, não deveria abrir caixas: {dialogos}")
+    log2 = [l["email"] for l in envio.ler_log(pasta2) if l["status"] == "enviado"]
+    if not log2 or len(log2) != len(lento.enviadas) or len(log2) == len(itens2):
+        falhas.append(f"log x enviados: {len(log2)} x {len(lento.enviadas)}")
+
     raiz.destroy()
     for falha in falhas:
         print("FALHA:", falha)

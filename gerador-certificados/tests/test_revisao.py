@@ -117,6 +117,20 @@ class TestRevisao(unittest.TestCase):
             [p.nome for p in confirmados], ["Ana Souza", "Bruno Costa", "Davi Lima"]
         )
 
+    def test_mesma_pessoa_em_outra_palestra_nao_e_duplicada(self) -> None:
+        def pessoa(nome: str, palestra: str) -> Participante:
+            return Participante(nome, "ana@exemplo.com", {"Nome": nome, "Palestra": palestra})
+
+        linhas = revisao.montar_revisao(
+            [pessoa("Ana Souza", "IA"), pessoa("ANA SOUZA", "Web")], padronizar=False
+        )
+        self.assertEqual([linha.status for linha in linhas], [revisao.STATUS_OK] * 2)
+        # Na mesma palestra, é repetição de verdade.
+        linhas = revisao.montar_revisao(
+            [pessoa("Ana Souza", "IA"), pessoa("Ana Souza", "IA")], padronizar=False
+        )
+        self.assertEqual([linha.status for linha in linhas], [revisao.STATUS_DUPLICADO] * 2)
+
     def test_padronizacao_recalculada_respeita_edicao_manual(self) -> None:
         revisao.editar(self.por_nome["Bruno Costa"], nome="  Bruno  da Costa ")
         revisao.recalcular(self.linhas, padronizar=False)
@@ -161,20 +175,26 @@ class TestExemploRenderizado(unittest.TestCase):
             self.assertTrue(area.intersects(pymupdf.Rect(80, 160, 500, 230)))
 
 
+def _pdf_com_imagem_grande(pdf, cor=(40, 60, 120)) -> bytes:
+    """Grava um PDF com uma imagem de ~500 dpi e devolve os bytes dele."""
+    documento = pymupdf.open()
+    pagina = documento.new_page(width=842, height=595)
+    # Imagem de 2000x1400 px num retângulo de 4 x 3 polegadas: ~500 dpi.
+    pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 2000, 1400), False)
+    pixmap.set_rect(pixmap.irect, (200, 220, 240))
+    pixmap.set_rect(pymupdf.IRect(0, 0, 1000, 700), cor)
+    pagina.insert_image(pymupdf.Rect(100, 100, 388, 316), pixmap=pixmap)
+    pagina.insert_text((100, 400), "Certificado", fontsize=24)
+    documento.save(str(pdf))
+    documento.close()
+    return pdf.read_bytes()
+
+
 class TestOtimizarModelo(unittest.TestCase):
     def test_reduz_guarda_original_e_nao_repete(self) -> None:
         pasta = armazenamento.obter_pasta_modelos()
         pdf = pasta / "Otimizavel.pdf"
-        documento = pymupdf.open()
-        pagina = documento.new_page(width=842, height=595)
-        # Imagem de 2000x1400 px num retângulo de 4 x 3 polegadas: ~500 dpi.
-        pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 2000, 1400), False)
-        pixmap.set_rect(pixmap.irect, (200, 220, 240))
-        pixmap.set_rect(pymupdf.IRect(0, 0, 1000, 700), (40, 60, 120))
-        pagina.insert_image(pymupdf.Rect(100, 100, 388, 316), pixmap=pixmap)
-        pagina.insert_text((100, 400), "Certificado", fontsize=24)
-        documento.save(str(pdf))
-        documento.close()
+        _pdf_com_imagem_grande(pdf)
         try:
             resultado = templates.otimizar_modelo(pdf.name)
             self.assertLess(resultado.depois, resultado.antes)
@@ -190,8 +210,18 @@ class TestOtimizarModelo(unittest.TestCase):
             segunda = templates.otimizar_modelo(pdf.name)
             self.assertIsNone(segunda.backup, "a segunda vez não deve mudar nada")
             self.assertEqual(segunda.depois, segunda.antes)
+
+            # O modelo é importado de novo com o mesmo nome (outro PDF): a
+            # nova otimização guarda o novo original sem apagar o antigo.
+            primeiro_backup = resultado.backup.read_bytes()
+            novo_original = _pdf_com_imagem_grande(pdf, cor=(250, 120, 30))
+            terceira = templates.otimizar_modelo(pdf.name)
+            self.assertIsNotNone(terceira.backup)
+            self.assertNotEqual(terceira.backup, resultado.backup)
+            self.assertEqual(terceira.backup.read_bytes(), novo_original)
+            self.assertEqual(resultado.backup.read_bytes(), primeiro_backup)
         finally:
-            for arquivo in pasta.glob("*Otimizavel.pdf"):
+            for arquivo in pasta.glob("*Otimizavel*.pdf"):
                 arquivo.unlink()
 
 

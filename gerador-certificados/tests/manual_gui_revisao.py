@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import shutil
 import sys
+import threading
 import time
 import tkinter as tk
 
 from tests import _ambiente  # noqa: F401  (antes de src)
 
-from src import armazenamento, gerador, revisao, templates
+from src import armazenamento, gerador, gui_revisao, revisao, templates
 from src.dados import COLUNA_NOME_ORIGINAL, Participante
 from src.gui_revisao import JanelaRevisao
 from tests.test_marcadores import _criar_modelo
@@ -62,6 +63,43 @@ def main() -> int:
         falhas.append(f"exemplo não chegou: {janela._var_exemplo.get()}")
     if "Bruno Costa Sobrinho" not in janela._var_exemplo.get():
         falhas.append(f"exemplo deveria usar o nome mais longo: {janela._var_exemplo.get()}")
+
+    # Cliques seguidos em incluir/excluir: um exemplo por vez (o PyMuPDF não
+    # aceita duas threads), e o último exemplo mostrado é o da lista final.
+    original = gui_revisao.renderizar_exemplo
+    simultaneos = {"agora": 0, "max": 0}
+    trava = threading.Lock()
+
+    def contado(*args, **kwargs):
+        with trava:
+            simultaneos["agora"] += 1
+            simultaneos["max"] = max(simultaneos["max"], simultaneos["agora"])
+        try:
+            time.sleep(0.2)
+            return original(*args, **kwargs)
+        finally:
+            with trava:
+                simultaneos["agora"] -= 1
+
+    gui_revisao.renderizar_exemplo = contado
+    for _ in range(4):
+        janela._alternar([2])
+        raiz.update()
+    janela._alternar([2])  # ímpar: Bruno Sobrinho fica excluído
+    limite = time.time() + 30
+    while (janela._exemplo_em_andamento or "Gerando" in janela._var_exemplo.get()) and time.time() < limite:
+        raiz.update()
+        time.sleep(0.05)
+    gui_revisao.renderizar_exemplo = original
+    if simultaneos["max"] != 1:
+        falhas.append(f"exemplos simultâneos: {simultaneos['max']}")
+    if "Bruno Costa Sobrinho" in janela._var_exemplo.get():
+        falhas.append(f"exemplo velho na tela: {janela._var_exemplo.get()}")
+    janela._alternar([2])  # volta a incluir
+    limite = time.time() + 30
+    while janela._exemplo_em_andamento and time.time() < limite:
+        raiz.update()
+        time.sleep(0.05)
 
     valores = [janela._tabela.item(i, "values") for i in janela._tabela.get_children()]
     if valores[0][1:3] != ("ANA SOUZA", "Ana Souza"):

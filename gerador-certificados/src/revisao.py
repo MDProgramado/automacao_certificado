@@ -12,8 +12,10 @@ Status
     e-mail inválido  — formato não confere (`dados.email_valido`). Fica
                        marcado: o certificado sai, e o envio falharia.
     duplicado        — o mesmo e-mail aparece em outra linha incluída, com
-                       outro nome. Antes uma das pessoas era descartada sem
-                       aviso; agora as duas ficam, e a revisão avisa.
+                       outro nome (ou com o mesmo nome na mesma palestra).
+                       Antes uma das pessoas era descartada sem aviso; agora
+                       as duas ficam, e a revisão avisa. A mesma pessoa em
+                       palestras diferentes não é duplicada.
 
 A padronização de nomes ("JOÃO DA SILVA" -> "João da Silva") é opcional e
 recalculável: o nome editado à mão numa linha nunca é sobrescrito por ela.
@@ -75,6 +77,20 @@ def _nome_final(original: str, padronizar: bool) -> str:
     return dados.nome_proprio(original) if padronizar else dados.nome_sem_padronizar(original)
 
 
+def _mesma_pessoa_outra_palestra(a: LinhaRevisao, b: LinhaRevisao) -> bool:
+    """
+    Mesmo nome (sem acentos nem caixa) e palestras diferentes.
+
+    É a mesma pessoa com um certificado por palestra: o e-mail repetido é
+    esperado e não vira "duplicado" (a mesma regra da deduplicação de
+    `dados.tratar_dados`, que mantém essas linhas).
+    """
+    return (
+        dados._normalizar(a.nome_final) == dados._normalizar(b.nome_final)
+        and a.participante.palestra != b.participante.palestra
+    )
+
+
 def recalcular(linhas: list[LinhaRevisao], padronizar: bool | None = None) -> None:
     """
     Recalcula nomes (se `padronizar` for dado) e status de todas as linhas.
@@ -104,7 +120,10 @@ def recalcular(linhas: list[LinhaRevisao], padronizar: bool | None = None) -> No
         elif not dados.email_valido(linha.email):
             linha.status, linha.detalhe = STATUS_EMAIL_INVALIDO, "confira o e-mail (formato inválido)"
         else:
-            outros = [o for o in por_email.get(linha.email, []) if o is not linha]
+            outros = [
+                o for o in por_email.get(linha.email, [])
+                if o is not linha and not _mesma_pessoa_outra_palestra(o, linha)
+            ]
             if outros:
                 nomes = ", ".join(o.nome_final for o in outros[:3])
                 linha.status, linha.detalhe = STATUS_DUPLICADO, f"mesmo e-mail que: {nomes}"

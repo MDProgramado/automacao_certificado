@@ -1863,9 +1863,11 @@ def gerar_certificado(
 
             # Remoção prévia do texto do template (modelos por marcadores):
             # todas as áreas ANTES de escrever qualquer bloco, para que a
-            # redação de um bloco nunca apague o texto novo de outro.
+            # redação de um bloco nunca apague o texto novo de outro. Cada
+            # área é a caixa de uma linha; só o miolo dela vai para a
+            # redação, para não levar junto a linha vizinha do template.
             areas = [
-                area
+                marcadores.miolo_da_linha(area)
                 for bloco in blocos.values()
                 if bloco.get("tipo") != "imagem"
                 for area in bloco.get("areas_remocao", [])

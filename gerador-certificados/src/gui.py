@@ -2594,6 +2594,11 @@ class Aplicacao(tk.Tk):
         if problema is not None:
             messagebox.showwarning("Antes de gerar", problema)
             return
+        if self._otimizando:
+            # A otimização troca o PDF do modelo no disco no fim: gerar ao
+            # mesmo tempo leria o arquivo que está sendo substituído.
+            messagebox.showinfo("Antes de gerar", "Aguarde a otimização do modelo terminar.")
+            return
 
         participantes = self._participantes_filtrados()
         modelo = self.dados_state.get("modelo")
@@ -5001,7 +5006,10 @@ class Aplicacao(tk.Tk):
         except Exception as erro:  # noqa: BLE001 - um evento ruim não para o laço
             self._log(f"Erro ao tratar evento: {erro}", nivel="erro")
 
-        if not self._fechar_ao_terminar and not self._destruida:
+        # Continua mesmo com `_fechar_ao_terminar`: é o evento de fim do
+        # trabalho ("concluido", "cancelado", "erro", "csv_pronto") que fecha
+        # a janela, e ele só chega se a fila continuar sendo lida.
+        if not self._destruida:
             self._iniciar_loop_eventos()
 
     def _tratar_evento(self, evento: tuple) -> None:
@@ -5159,6 +5167,9 @@ class Aplicacao(tk.Tk):
         )
         self._preparar_envio(resultado)
         self._encerrar_se_pendente()
+        if self._destruida:
+            # Saída pedida durante o lote: o que vem abaixo mexe em widgets.
+            return
 
         # Atalho do último PDF: o rótulo só aparece depois do lote e abre o
         # arquivo num clique, que é a conferência imediata pós-geração. O
@@ -5196,6 +5207,14 @@ class Aplicacao(tk.Tk):
             envio.salvar_lista(resultado.pasta, itens)
         except OSError as erro:
             self._log(f"Não foi possível gravar a lista de envio: {erro}", nivel="aviso")
+        if self._aba_envio.ocupada:
+            # A aba recusa trocar de execução no meio de um envio.
+            self._log(
+                "A aba 'Enviar por e-mail' está ocupada com outro envio. Quando ele "
+                "terminar, use 'Abrir outra execução...' e escolha a pasta deste lote.",
+                nivel="aviso",
+            )
+            return
         self._aba_envio.definir_execucao(Path(resultado.pasta), itens)
         self._log("Para mandar os certificados por e-mail, use a aba 'Enviar por e-mail'.")
 
@@ -5229,8 +5248,9 @@ class Aplicacao(tk.Tk):
         self._var_status.set("Pronto")
         self._atualizar_estado_da_interface()
         self._log(mensagem.splitlines()[0], nivel="erro")
-        self._encerrar_se_pendente()
+        # O erro aparece antes de a janela fechar (se a saída foi pedida).
         messagebox.showerror("Erro", mensagem)
+        self._encerrar_se_pendente()
 
     def _encerrar_se_pendente(self) -> None:
         """Fecha a janela se o usuário pediu para sair durante a geração."""
@@ -5282,11 +5302,16 @@ class Aplicacao(tk.Tk):
             if not messagebox.askyesno(
                 "Envio em andamento",
                 "Há e-mails sendo enviados. Sair mesmo assim?\n\n"
-                "O que já saiu está no send_log.csv; ao enviar de novo esta "
-                "execução, quem já recebeu é pulado.",
+                "O programa fecha depois do e-mail em andamento. O que já saiu "
+                "está no send_log.csv; ao enviar de novo esta execução, quem já "
+                "recebeu é pulado.",
             ):
                 return
-            self._aba_envio.cancelar()
+            # A janela só fecha quando a thread de envio anotar o último
+            # e-mail no log: `encerrar` chama `_ao_fechar` de novo no fim.
+            if self._aba_envio.encerrar(self._ao_fechar):
+                self._var_status.set("Fechando depois do e-mail em andamento...")
+                return
         if not (self._gerando or self._carregando_planilha):
             self._salvar_config_evento()
             self.destroy()
