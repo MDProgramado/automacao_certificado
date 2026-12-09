@@ -27,3 +27,12 @@ pandas>=2.2
 # CSV e Excel). O pandas não traz um leitor de Excel na instalação padrão:
 # sem esta dependência, abrir um .xlsx falha com ImportError.
 openpyxl>=3.1
+
+# Envio dos certificados pela API do Gmail (aba "Enviar por e-mail").
+# Escopo único: gmail.send. Importadas só quando o envio é usado.
+google-api-python-client>=2.100
+google-auth-oauthlib>=1.2
+# Guarda o token OAuth no Gerenciador de Credenciais do Windows (ou no
+# chaveiro do sistema); sem ele, o token vai para um arquivo restrito na
+# pasta de dados do usuário.
+keyring>=24

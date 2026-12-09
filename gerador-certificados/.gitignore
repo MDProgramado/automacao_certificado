@@ -4,10 +4,12 @@ saida/*
 config_evento.json
 recentes.json
 send_log*.csv
+lista_envio.csv
 templates_backup_migrado/
 
 # Credenciais do Google (nunca versionar)
 token.json
+token*.json
 credentials*.json
 
 # Backups e arquivos temporários

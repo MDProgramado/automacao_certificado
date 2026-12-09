@@ -46,6 +46,25 @@ except Exception:
 
 hiddenimports = ["PIL.ImageTk"] + collect_submodules("openpyxl")
 
+# Envio pelo Gmail (src/envio.py). As bibliotecas do Google são importadas
+# dentro das funções, então a análise estática precisa das dicas abaixo.
+# O googleapiclient lê o "documento de descoberta" da API de um JSON do
+# pacote: só o do Gmail vai junto (os 600+ de todas as APIs somam ~110 MB).
+try:
+    import googleapiclient
+
+    _documentos = Path(googleapiclient.__file__).parent / "discovery_cache" / "documents"
+    datas.append((str(_documentos / "gmail.v1.json"), "googleapiclient/discovery_cache/documents"))
+    hiddenimports += [
+        "googleapiclient.discovery",
+        "google.oauth2.credentials",
+        "google.auth.transport.requests",
+        "google_auth_oauthlib.flow",
+        "keyring.backends.Windows",
+    ]
+except ImportError:
+    pass
+
 a = Analysis(
     [str(RAIZ / "main.py")],
     pathex=[str(RAIZ)],

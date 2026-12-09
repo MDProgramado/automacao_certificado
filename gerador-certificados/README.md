@@ -2,8 +2,8 @@
 
 > Automação desktop para emissão em lote de certificados de eventos e
 > palestras, a partir da planilha de inscritos exportada do Google Forms.
-> Uma leitura de CSV até centenas de PDFs prontos — offline, com prévia,
-> cancelamento e tratamento de dados de verdade.
+> Uma leitura de CSV até centenas de PDFs prontos — com prévia,
+> conferência antes do lote, cancelamento e envio opcional pelo Gmail.
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![PyMuPDF](https://img.shields.io/badge/PDF-PyMuPDF-00447C)
@@ -33,6 +33,7 @@
 - [Como construir o executável](#como-construir-o-executável)
 - [Formato da planilha](#formato-da-planilha)
 - [Preparar o modelo: marcadores entre colchetes](#preparar-o-modelo-marcadores-entre-colchetes)
+- [Enviar por e-mail (Gmail)](#enviar-por-e-mail-gmail)
 - [Onde ficam os arquivos](#onde-ficam-os-arquivos)
 - [Estrutura do projeto](#estrutura-do-projeto)
 - [Limitações conhecidas e roadmap](#limitações-conhecidas-e-roadmap)
@@ -79,7 +80,10 @@ Já foi usado em produção para gerar certificados reais das paradas do EQD.
    `saida/AAAA-MM-DD_HHMM_<evento>/`; gerar de novo na mesma pasta substitui
    o arquivo, e o sufixo `_2` só aparece para duas pessoas diferentes com o
    mesmo nome no mesmo lote.
-7. **Cuida da primeira execução**: cria um modelo de exemplo embutido
+7. **Envia por e-mail (opcional)**: um e-mail por pessoa, com o PDF anexado,
+   pela API do Gmail da conta autorizada no computador — com teste para si
+   mesmo, confirmação, registro `send_log.csv` e retomada.
+8. **Cuida da primeira execução**: cria um modelo de exemplo embutido
    quando a pasta de modelos está vazia, abre uma janela de boas-vindas
    com os três passos (uma única vez, lembrada por um marcador) e traz
    uma janela de Ajuda completa no botão do cabeçalho.
@@ -352,6 +356,7 @@ nomes e e-mails dos testes são fictícios.
 | `tests/test_gerador.py` | pares (participante, caminho), pasta por execução, sobrescrita |
 | `tests/test_marcadores.py` | modelo sintético com fundo colorido: detecção de marcadores (inclusive quebrados), negrito inline, nenhum `[` na saída, pixels do fundo intactos, nome longo reduzido até o piso de 70% |
 | `tests/test_revisao.py` | e-mail válido, padronização opcional, duplicados avisados, recorte da frase, `otimizar_modelo` |
+| `tests/test_envio.py` | Gmail **falso** (sem rede): MIME com anexo e acentos, retomada pelo log, 429/5xx, erro permanente, cancelamento, limite diário, token, escopo único |
 | `tests/manual_*.py` | verificações que abrem janelas ou imprimem demonstrações (`python -m tests.manual_gui_revisao`, etc.) |
 
 ---
@@ -367,7 +372,7 @@ nomes e e-mails dos testes são fictícios.
 | Imagens/preview | Pillow |
 | Persistência | JSON + arquivos em disco (sem banco) |
 | Testes | unittest + smoke test, stdlib + deps de produção |
-| Redes/serviços | nenhum — 100% offline |
+| Redes/serviços | só o envio opcional: Gmail API (`google-api-python-client`, `google-auth-oauthlib`, `keyring`) |
 
 ---
 
@@ -536,6 +541,84 @@ Detalhes do formato em [`templates/LEIA-ME.md`](templates/LEIA-ME.md).
 
 ---
 
+## Enviar por e-mail (Gmail)
+
+A aba **Enviar por e-mail** manda cada certificado para o e-mail da pessoa,
+um e-mail por pessoa, com o PDF anexado. Gerar e enviar são passos
+separados: gerar nunca envia nada.
+
+**Premissas.** O e-mail sai da conta Google autorizada **neste computador,
+por este usuário do Windows**. O programa pede só o escopo
+`https://www.googleapis.com/auth/gmail.send` — consegue enviar, mas não ler,
+apagar ou listar e-mails. Por isso ele também não descobre sozinho o
+endereço da conta: você o informa na aba, e o "Enviar teste para mim"
+confirma qual conta está enviando.
+
+### Configuração única no Google Cloud
+
+1. Em <https://console.cloud.google.com/>, crie um projeto (ex.: "Certificados").
+2. **APIs e serviços › Biblioteca** → ative a **Gmail API**.
+3. **APIs e serviços › Tela de consentimento OAuth** (Google Auth Platform):
+   - tipo de usuário **Externo** (conta Gmail comum) ou **Interno** (se for
+     uma organização Google Workspace e só gente dela for usar);
+   - nome do app, e-mail de suporte e e-mail do desenvolvedor;
+   - em **Acesso a dados / Escopos**, adicione apenas `.../auth/gmail.send`;
+   - em **Público / Usuários de teste**, adicione o e-mail de cada conta
+     que vai enviar (no modo Teste cabem até **100 usuários de teste**).
+4. **APIs e serviços › Credenciais › Criar credenciais › ID do cliente
+   OAuth**, tipo **App para computador** (Desktop app). Baixe o JSON.
+5. No programa: **Escolher credentials.json...** — o arquivo é copiado para
+   `%APPDATA%\GeradorCertificados\envio\credentials.json`. Ele **não**
+   vai para o git (`.gitignore`) nem para dentro do `.exe`; cada computador
+   recebe o seu.
+6. **Autorizar conta Google**: o navegador abre, você entra na conta e
+   aceita. Como o app não é verificado pelo Google, aparece o aviso "O Google
+   não verificou este app" → **Continuar** (é o seu próprio projeto).
+
+**Modo Teste expira em 7 dias.** Enquanto a tela de consentimento estiver em
+"Teste", a autorização vale **7 dias**; depois o programa abre o navegador
+de novo para reautorizar (é só aceitar). Para não expirar, publique o app
+em "Produção" — com um escopo sensível como `gmail.send` isso pede a
+verificação do Google — ou, num Workspace, use o tipo **Interno**.
+
+**Onde fica o token.** No Gerenciador de Credenciais do Windows (via
+`keyring`, serviço "GeradorCertificados"). Sem `keyring`, num arquivo
+`envio/token_gmail.json` na pasta de dados do usuário, com permissão só do
+dono (no Windows, a própria `%APPDATA%` já é restrita ao usuário). Nunca no
+repositório. "Desconectar" apaga o token deste computador; para revogar no
+Google: myaccount.google.com › Segurança › Apps com acesso à conta.
+
+### Enviar
+
+1. Gere os certificados: a execução entra sozinha na aba de envio (ou use
+   **Abrir outra execução...** e escolha uma pasta em `saida/`).
+2. Ajuste assunto e texto; `{nome}` e `{palestra}` são trocados para cada
+   pessoa (UTF-8: acentos funcionam no assunto, no corpo e no anexo).
+3. **Enviar teste para mim** — manda um certificado de exemplo, com
+   `[TESTE]` no assunto, só para o seu e-mail.
+4. **Enviar N e-mail(s)** — a confirmação mostra a quantidade e o remetente.
+
+### Segurança do lote
+
+- **`send_log.csv`** na pasta da execução: `email, arquivo, status,
+  id_mensagem, horario`, gravado a cada e-mail. Enviar de novo a mesma
+  execução **pula quem já tem status `enviado`** e tenta de novo só os que
+  falharam.
+- `lista_envio.csv` (nome, e-mail, palestra, arquivo) também fica na pasta
+  da execução, para retomar o envio em outro dia sem gerar de novo.
+- Pausa configurável entre e-mails (padrão 1 s); em HTTP 429 ou 5xx, novas
+  tentativas com espera crescente (2, 4, 8, 16 s...). **Cancelar** para
+  depois do e-mail em andamento, e o log fica consistente.
+- **Limite diário.** Uma conta Gmail comum aceita cerca de **500
+  destinatários por dia**. O programa soma os envios do dia (de todas as
+  execuções) e **para sozinho em 400**, avisando já na confirmação. O
+  resto fica pendente: no dia seguinte, abra a mesma execução e clique em
+  Enviar — o `send_log.csv` pula quem já recebeu.
+- Pessoas sem e-mail não são enviadas; e-mails corrigidos na conferência
+  antes de gerar são os usados no envio.
+
+---
+
 ## Onde ficam os arquivos
 
 Tudo que o programa grava fica na **pasta de dados do usuário**, fora do
@@ -551,9 +634,10 @@ projeto — é o que permite distribuir como `.exe`.
 | Dentro dela | Conteúdo |
 |---|---|
 | `modelos/` | PDFs de modelo e seus `.json` de metadados (o original de um modelo otimizado fica como `_original_<nome>.pdf`) |
-| `saida/` | certificados gerados, uma subpasta por execução (`AAAA-MM-DD_HHMM_<evento>/`) |
+| `saida/` | certificados gerados, uma subpasta por execução (`AAAA-MM-DD_HHMM_<evento>/`, com `lista_envio.csv` e `send_log.csv`) |
 | `fontes/` | fontes `.ttf`/`.otf`/`.ttc` importadas |
 | `assinaturas/` | imagem da assinatura |
+| `envio/` | `credentials.json`, preferências do e-mail, contagem diária (e o token, se não houver `keyring`) |
 | `config_evento.json` | dados do evento (cache local, nunca sai da máquina) |
 | `recentes.json` | último arquivo usado em cada campo |
 
@@ -588,13 +672,15 @@ gerador-certificados/
 │   ├── armazenamento.py     # pastas graváveis + migração (camada 0)
 │   ├── dados.py             # leitura/limpeza/validação da planilha
 │   ├── revisao.py           # regras da conferência antes de gerar
+│   ├── envio.py             # Gmail API: OAuth, MIME, lote, send_log.csv
 │   ├── marcadores.py        # detecção de [marcadores], redação, HTML
 │   ├── templates.py         # modelos, metadados v1/v2, fontes, otimização
 │   ├── gerador.py           # escrita dos PDFs, lote, união, progresso
 │   ├── exemplo.py           # modelo de exemplo do 1º uso + texto da ajuda
 │   ├── gui.py               # interface Tkinter (abas Gerar/Importar/Editar)
 │   ├── gui_importar.py      # aba "Importar modelo"
-│   └── gui_revisao.py       # janela "Conferir antes de gerar"
+│   ├── gui_revisao.py       # janela "Conferir antes de gerar"
+│   └── gui_envio.py         # aba "Enviar por e-mail"
 ├── tests/
 │   ├── test_*.py            # unittest
 │   ├── manual_*.py          # verificações manuais/demonstrações
@@ -614,8 +700,9 @@ Listar limitações com clareza faz parte do projeto:
 - Modelos de **página única** — páginas extras são ignoradas com aviso.
 - O modelo PDF **não é redesenhado**: os certificados são cópias com texto
   por cima (e máscara). Mudar o desenho exige editar o PDF de origem.
-- Sem envio de e-mail, QR code ou assinatura criptográfica — o e-mail é
-  apenas uma coluna usada para deduplicação, e a assinatura é uma imagem.
+- Sem QR code nem assinatura criptográfica — a assinatura é uma imagem.
+- O envio usa a cota da conta Gmail (~500/dia); o programa para em 400.
+  O modo Teste do Google Cloud exige reautorizar a cada 7 dias.
 - A planilha é lida inteira na memória; dezenas de milhares de linhas podem
   ficar lentas.
 - O `.exe` tem ~160 MB; ~46 MB são pandas/numpy (ver

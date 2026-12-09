@@ -85,8 +85,19 @@ Para instalar um atalho: clique com o botão direito em
 
 PRIVACIDADE
 -----------
-O programa funciona 100% offline. Nenhum dado é enviado pela internet:
-planilha, nomes, e-mails e certificados ficam somente no seu computador.
+Gerar certificados funciona 100% offline: planilha, nomes, e-mails e
+certificados ficam somente no seu computador.
+
+A internet só é usada se você usar a aba "Enviar por e-mail": aí cada
+certificado vai, pelo Gmail da conta que você autorizar, para o e-mail da
+própria pessoa. O programa só tem permissão para ENVIAR (não lê a sua
+caixa). Antes, use "Enviar teste para mim". O registro do que foi enviado
+fica em send_log.csv, na pasta da execução; enviar de novo pula quem já
+recebeu. Limite: o programa para em 400 e-mails por dia (o Gmail aceita
+cerca de 500) — continue no dia seguinte.
+
+A configuração da conta Google (credentials.json) está explicada no
+README do projeto, seção "Enviar por e-mail (Gmail)".
 
 
 SE ALGO DER ERRADO
