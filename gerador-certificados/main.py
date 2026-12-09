@@ -89,8 +89,8 @@ def _preparar_dados() -> Path:
     lado do executável é extraído para um diretório temporário a cada start.
     Ver `src.armazenamento` para os caminhos por sistema operacional.
 
-    A chamada a `obter_pasta_modelos()` também dispara a migração do
-    `templates/` antigo, que é renomeado para `templates_backup_migrado/`.
+    A chamada a `obter_pasta_modelos()` também copia o modelo de
+    `templates/` para a pasta de dados quando ela ainda não tem modelos.
 
     Returns:
         Path: A pasta de dados, com as subpastas já criadas.

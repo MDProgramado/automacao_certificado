@@ -11,9 +11,11 @@ Regras de conduta do teste:
     - Não aborta no primeiro erro. Cada etapa é registrada como OK ou FALHA e
       o teste continua, para que uma execução mostre TODAS as falhas de uma vez.
     - Códigos de saída: 0 se tudo passou, 1 se alguma etapa falhou.
-    - Nada é criado fora das pastas de modelos e de saída (que ficam na pasta
-      de dados do usuário), e tudo o que for criado é removido no final —
-      inclusive quando o teste é interrompido.
+    - Roda numa pasta de dados TEMPORÁRIA (variável de ambiente
+      GERADOR_CERTIFICADOS_DADOS, definida antes de importar `src`): os
+      modelos, a saída e a configuração reais do usuário não são lidos nem
+      alterados, e o resultado não depende do que já existe em `saida/`.
+      A pasta temporária é apagada no final, mesmo com o teste interrompido.
 
 Etapas:
     1. Ambiente        — pastas do projeto e modelo disponível
@@ -29,8 +31,10 @@ Etapas:
 from __future__ import annotations
 
 import io
+import os
 import shutil
 import sys
+import tempfile
 import time
 import traceback
 from collections.abc import Callable
@@ -43,6 +47,11 @@ from typing import Any
 RAIZ_PROJETO = Path(__file__).resolve().parent.parent
 if str(RAIZ_PROJETO) not in sys.path:
     sys.path.insert(0, str(RAIZ_PROJETO))
+
+# Pasta de dados temporária: precisa existir ANTES do import de `src`, porque
+# as constantes abaixo (e alguns módulos) calculam as pastas no import.
+PASTA_DADOS_TEMPORARIA = Path(tempfile.mkdtemp(prefix="smoke_certificados_"))
+os.environ["GERADOR_CERTIFICADOS_DADOS"] = str(PASTA_DADOS_TEMPORARIA)
 
 import pymupdf  # noqa: E402 - import após o ajuste do caminho, por necessidade
 
@@ -65,8 +74,9 @@ TEMPO_MAXIMO = 30.0
 TENTATIVAS_REMOCAO = 5
 INTERVALO_REMOCAO = 0.3
 
-# Pastas usadas pelo teste: as do programa (pasta de dados do usuário), e não
-# as do projeto. Assim o teste roda igual em desenvolvimento e num `.exe`.
+# Pastas usadas pelo teste: as do programa, resolvidas dentro da pasta de dados
+# temporária. Na primeira chamada, o modelo de `templates/` do projeto é
+# copiado para lá (se existir); senão o teste cria um modelo sintético.
 PASTA_TEMPLATES = armazenamento.obter_pasta_modelos()
 PASTA_SAIDA = armazenamento.obter_pasta_saida_padrao()
 
@@ -820,7 +830,7 @@ class SmokeTest:
         Roda a etapa de limpeza e imprime a confirmação do repositório.
         """
         self.relatorio.executar("Limpeza: remover tudo o que o teste criou", self._etapa8_limpeza)
-        print("Limpeza concluída. Repositório intacto.")
+        print("Limpeza concluída. Pasta de dados real não foi usada.")
 
 
 def main() -> int:
@@ -847,6 +857,7 @@ def main() -> int:
         print(traceback.format_exc().rstrip())
     finally:
         teste.finalizar()
+        shutil.rmtree(PASTA_DADOS_TEMPORARIA, ignore_errors=True)
 
     return teste.relatorio.resumir()
 

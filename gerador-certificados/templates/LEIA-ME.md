@@ -189,6 +189,7 @@ Renderiza texto corrido com quebra automática de linha dentro de um retângulo.
 | `cor` | `string` | `"#000000"` | Cor em `#RRGGBB`. |
 | `alinhamento` | `"justify"` \| `"left"` \| `"center"` \| `"right"` | `"justify"` | Alinhamento do parágrafo. |
 | `espacamento_linhas` | `float` | `1.2` | Multiplicador de espaçamento entre linhas (ex.: `1.3` = 130%). |
+| `mascara` | `[x0, y0, x1, y1]` | *(ausente)* | **Opcional.** Retângulo pintado de branco antes de escrever. Ver "Máscara opcional". |
 
 #### `"tipo": "linha"`
 
@@ -204,6 +205,68 @@ inline no campo `texto`.
 | `fonte` | `string` | `"helv"` | Nome interno do PyMuPDF ou caminho de arquivo de fonte. |
 | `tamanho` | `float` | `14.0` | Tamanho da fonte em pontos. |
 | `cor` | `string` | `"#212121"` | Cor em `#RRGGBB`. |
+| `mascara` | `[x0, y0, x1, y1]` | *(ausente)* | **Opcional.** Área extra a apagar antes de escrever; o placeholder que colidir com a escrita já sai sozinho. Ver "Máscara opcional". |
+
+---
+
+### Máscara opcional (`mascara`)
+
+Disponível nos tipos `"linha"` e `"paragrafo"`. É um retângulo
+`[x0, y0, x1, y1]` **em pontos**, preenchido de branco **antes** de o
+texto novo ser escrito, servindo para **apagar o texto original do
+template** naquela região.
+
+Serve ao caso mais comum de certificado com texto duplicado: o PDF traz um
+placeholder impresso (ex.: `[Nome e Cargo do Coordenador do Evento]`) e o
+bloco escreve o valor real por cima, mas o original continua visível atrás.
+
+- No tipo `"linha"` a máscara é aplicada antes de escrever as linhas.
+- No tipo `"paragrafo"` a `mascara` **substitui** o `retangulo` como área a
+  apagar (a caixa em que o texto flui continua sendo o `retângulo`) — às
+  vezes a área a apagar é maior que a área de texto.
+
+#### Remoção automática do placeholder colidente
+
+Bloco `"linha"` **não depende da `mascara` para não sair sobreposto**.
+Antes de escrever, o gerador mede a caixa da escrita nova e apaga qualquer
+span do template que colidir com ela (mais 4 pt de folga em cada lado).
+Assim:
+
+- JSON antigo, **sem** `mascara`: os placeholders `[Data de emissão]` e
+  `[Nome e Cargo do Coordenador do Evento]` são removidos sozinhos — era
+  esse o bug que deixava os dois textos empilhados na mesma faixa.
+- Bloco em região vazia: nada é apagado (a remoção só acontece quando há
+  colisão real).
+- Com `mascara`: as duas coisas valem — a região declarada **mais** o
+  texto colidente. A `mascara` serve para apagar uma área maior que a
+  própria colisão.
+
+#### A `mascara` é opcional
+
+Se o JSON não tem `mascara`, o bloco é renderizado normalmente (o
+placeholder colidente ainda é removido, conforme acima). Nenhum JSON
+antigo precisa ser reescrito.
+
+Exemplo (bloco `"linha"` sobre um placeholder do template):
+
+```json
+"coordenador": {
+  "tipo": "linha",
+  "x": 421,
+  "y": 580,
+  "ancora": "center",
+  "texto": "{coordenador}\n{cargo_coordenador}",
+  "fonte": "tiro",
+  "tamanho": 12,
+  "cor": "#000000",
+  "mascara": [230.0, 556.0, 612.0, 612.0]
+}
+```
+
+Na aba **Editar Template** da interface o campo existe como a opção
+**"Apagar texto original nesta região (máscara)"** (em blocos `"linha"`) e
+**"Aplicar máscara em região diferente do retângulo"** (em blocos
+`"paragrafo"`), que liberam os Spinboxes X0/Y0/X1/Y1.
 
 ---
 

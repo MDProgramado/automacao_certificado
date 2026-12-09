@@ -29,13 +29,18 @@ Por que este módulo existe
     bem_vindo_mostrado.json   marcador da janela de boas-vindas (gravado
                              pela interface, lido na primeira execução)
 
-Migração do modo antigo
------------------------
-    Quem usava o projeto em modo de desenvolvimento tinha tudo em
-    `<projeto>/templates/` e `<projeto>/saida/`. Na primeira execução, o que
-    estiver em `templates/` é copiado para a pasta de dados e a pasta original
-    é **renomeada** para `templates_backup_migrado/` — nada é apagado. O
-    operador confere a cópia e apaga o backup quando quiser.
+Modelos do projeto
+------------------
+    Em modo de desenvolvimento, `<projeto>/templates/` traz o modelo de
+    exemplo versionado no git. Na primeira execução (pasta de modelos sem
+    nenhum arquivo visível), os PDFs e JSONs de lá são COPIADOS para a pasta
+    de dados. A pasta do projeto nunca é renomeada nem alterada.
+
+Pasta de dados alternativa
+--------------------------
+    A variável de ambiente `GERADOR_CERTIFICADOS_DADOS` troca a pasta de
+    dados inteira. Os testes usam isso para rodar numa pasta temporária sem
+    tocar nos modelos e certificados reais do usuário.
 
 Exemplo
 -------
@@ -77,8 +82,11 @@ ARQUIVO_RECENTES = "recentes.json"
 # Pasta usada quando o sistema não informa onde fica a pasta de dados.
 PASTA_FALLBACK = ".gerador_certificados"
 
-# Pasta de modelos do modo antigo (dev) e o nome que ela recebe depois da
-# migração. O sufixo "backup" deixa claro que nada foi apagado.
+# Variável de ambiente que substitui a pasta de dados (usada pelos testes).
+VARIAVEL_PASTA_DADOS = "GERADOR_CERTIFICADOS_DADOS"
+
+# Pasta de modelos versionada no projeto (modo de desenvolvimento) e o nome
+# antigo da pasta renomeada por versões anteriores da migração.
 PASTA_MODELOS_PROJETO = "templates"
 PASTA_MODELOS_BACKUP = "templates_backup_migrado"
 
@@ -127,10 +135,16 @@ def _raiz_dos_dados() -> Path:
     Calcula a pasta de dados do usuário para o sistema operacional atual.
 
     Não cria nada: a criação é responsabilidade de `obter_pasta_dados`.
+    A variável de ambiente `GERADOR_CERTIFICADOS_DADOS`, quando definida,
+    tem prioridade sobre o padrão do sistema.
 
     Returns:
         Path: Caminho da pasta de dados, ainda talvez inexistente.
     """
+    substituta = os.environ.get(VARIAVEL_PASTA_DADOS, "").strip()
+    if substituta:
+        return Path(substituta)
+
     if sys.platform == "win32":
         base = os.environ.get("APPDATA")
         if base:
@@ -155,8 +169,7 @@ def _copiar_modelos_do_projeto(destino: Path) -> int:
     JSON. A subpasta `fontes/`, se existir, é copiada inteira para a pasta de
     fontes — é o que segura a fonte do rodapé de quem já usava o EQD.
 
-    A pasta de origem não é apagada em momento algum: a renomeação para
-    `templates_backup_migrado/` acontece em `_migrar_modelos_do_projeto()`.
+    A pasta de origem não é alterada em momento algum.
 
     Args:
         destino: Pasta de modelos da pasta de dados do usuário.
@@ -217,28 +230,26 @@ def _migrar_fontes_do_projeto(destino: Path) -> None:
 
 def _migrar_modelos_do_projeto() -> None:
     """
-    Move os modelos do modo antigo para a pasta de dados do usuário.
+    Copia os modelos de `<projeto>/templates/` para a pasta de dados.
 
-    Roda na primeira execução (na prática, na primeira vez que alguém pede a
-    pasta de modelos). Nada é apagado: `templates/` é renomeada para
-    `templates_backup_migrado/`, e é essa pasta renomeada que impede a
-    migração de rodar de novo.
+    Só age quando a pasta de modelos do usuário não tem nenhum arquivo
+    visível (primeira execução, ou pasta de testes recém-criada): um modelo
+    que o operador apagou de propósito não volta sozinho enquanto houver
+    outro modelo lá. A pasta do projeto nunca é renomeada nem alterada.
 
-    Falhas de cópia ou de renomeação são registradas em stderr e não
-    interrompem o programa: sem modelos o operador ainda consegue importar
-    um PDF pela interface.
+    Falhas de cópia são registradas em stderr e não interrompem o programa:
+    sem modelos o operador ainda consegue importar um PDF pela interface.
     """
     origem = _raiz_do_projeto() / PASTA_MODELOS_PROJETO
-    backup = _raiz_do_projeto() / PASTA_MODELOS_BACKUP
-
     if not origem.is_dir():
         return
 
-    # Já migrado: a pasta de backup é a marca de que isso aconteceu uma vez.
-    if backup.exists():
-        return
-
+    # `obter_pasta_dados()` e não `obter_pasta_modelos()`: esta função é
+    # chamada DE dentro dela, e a pasta já foi criada ali.
+    pasta_modelos = obter_pasta_dados() / SUBPASTA_MODELOS
     try:
+        if any(not item.name.startswith((".", "_")) for item in pasta_modelos.iterdir()):
+            return
         tem_modelo = any(
             item.is_file() and item.suffix.lower() in EXTENSOES_MODELO
             for item in origem.iterdir()
@@ -250,31 +261,10 @@ def _migrar_modelos_do_projeto() -> None:
     if not tem_modelo:
         return
 
-    # `obter_pasta_dados()` e não `obter_pasta_modelos()`: esta função é
-    # chamada DE dentro dela, e a pasta já foi criada ali.
-    pasta_modelos = obter_pasta_dados() / SUBPASTA_MODELOS
-    pasta_fontes = obter_pasta_fontes()
     copiados = _copiar_modelos_do_projeto(pasta_modelos)
-    _migrar_fontes_do_projeto(pasta_fontes)
-
-    if copiados == 0:
-        _log(f"nenhum modelo copiado de '{origem}'; nada foi renomeado.")
-        return
-
-    try:
-        origem.rename(backup)
-    except OSError as erro:
-        _log(
-            f"modelos copiados para '{pasta_modelos}', mas '{origem}' não pôde ser "
-            f"renomeada para '{backup.name}': {erro}"
-        )
-        return
-
-    _log(
-        f"{copiados} arquivo(s) migrado(s) de '{origem}' para '{pasta_modelos}'.\n"
-        f"A pasta original foi preservada em '{backup}' — "
-        f"confira a cópia e apague o backup quando quiser."
-    )
+    _migrar_fontes_do_projeto(obter_pasta_fontes())
+    if copiados:
+        _log(f"{copiados} arquivo(s) copiado(s) de '{origem}' para '{pasta_modelos}'.")
 
 
 def _ler_recentes() -> dict[str, str]:
