@@ -28,8 +28,10 @@ COMO USAR
      depender de arquivo nenhum.
 
   3. MODELO — clique em "Importar modelo..." e escolha o PDF do seu
-     certificado. Se houver um arquivo .json com o mesmo nome ao lado do
-     PDF, ele é importado junto (é onde ficam as posições dos campos).
+     certificado. Se o PDF tiver os campos escritos entre colchetes, como
+     [Nome do Participante] e [Data de emissão], o programa os encontra e
+     mostra um seletor para cada um; a escolha é salva sozinha. Se houver um
+     arquivo .json com o mesmo nome ao lado do PDF, ele é importado junto.
 
   4. PLANILHA — clique em "Selecionar CSV..." e escolha a exportação da
      planilha de participantes.
@@ -37,8 +39,11 @@ COMO USAR
   5. DADOS DO EVENTO — preencha nome da palestra, data, carga horária,
      cidade etc. Uma única vez por palestra; o programa lembra na próxima.
 
-  6. GERAÇÃO — clique em "GERAR TODOS". Os PDFs aparecem na pasta de
-     saída, e o botão ao lado abre essa pasta.
+  6. GERAÇÃO — clique em "GERAR TODOS". Antes de gerar, a janela
+     "Conferir antes de gerar" mostra a frase do certificado com um nome de
+     exemplo e a lista de quem vai receber (nome, e-mail e avisos), para
+     corrigir o que precisar. Confirme, e os PDFs aparecem numa pasta nova
+     dentro de "saida" (uma por execução); o botão ao lado abre essa pasta.
 
   A qualquer momento, o botão "Ajuda" no topo da janela abre a ajuda
   completa, com os caminhos das pastas e a lista de campos que o modelo

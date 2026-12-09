@@ -19,6 +19,7 @@ _tmp_*
 build/
 dist/
 *.spec
+!GeradorCertificados.spec
 
 # Python
 __pycache__/
