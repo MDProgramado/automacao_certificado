@@ -111,7 +111,8 @@ from pathlib import Path
 from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 from typing import Any
 
-from . import armazenamento, dados, exemplo, gerador, templates
+from . import armazenamento, dados, envio, exemplo, gerador, templates
+from .gui_envio import AbaEnvio
 from .gui_importar import AbaImportarModelo
 from .gui_revisao import JanelaRevisao
 from .dados import COLUNAS_PALESTRA_CANDIDATAS, PALESTRA_UNICA, Participante
@@ -995,6 +996,8 @@ class Aplicacao(tk.Tk):
         # Escolha da caixa "Padronizar nomes" da revisão, lembrada na sessão.
         self._padronizar_nomes = True
         self._otimizando = False
+        # Configuração do último lote: a palestra do e-mail segue a do certificado.
+        self._config_ultima_geracao: gerador.ConfiguracaoGeracao | None = None
 
         # Quantas palestras a planilha tem, para o rótulo do bloco 1.
         self._total_palestras = 0
@@ -1095,7 +1098,12 @@ class Aplicacao(tk.Tk):
             registrar=lambda mensagem, nivel="info": self._log(mensagem, nivel=nivel),
             ao_usar=self._usar_modelo_importado,
         )
+        # Aba "Enviar por e-mail": Gmail API, escopo só de envio (src/envio.py).
+        self._aba_envio = AbaEnvio(
+            abas, registrar=lambda mensagem, nivel="info": self._log(mensagem, nivel=nivel)
+        )
         abas.add(aba_gerar, text="Gerar Certificados")
+        abas.add(self._aba_envio, text="Enviar por e-mail")
         abas.add(self._aba_importar, text="Importar modelo")
         abas.add(aba_editar, text="Editar Template")
 
@@ -2638,6 +2646,7 @@ class Aplicacao(tk.Tk):
         if self._gerando or not participantes:
             return
 
+        self._config_ultima_geracao = config
         self._gerando = True
         self._cancelar = False
         self._gerados = 0
@@ -5148,6 +5157,7 @@ class Aplicacao(tk.Tk):
             resumo.replace("\n", " "),
             nivel="aviso" if resultado.erros else "sucesso",
         )
+        self._preparar_envio(resultado)
         self._encerrar_se_pendente()
 
         # Atalho do último PDF: o rótulo só aparece depois do lote e abre o
@@ -5171,6 +5181,23 @@ class Aplicacao(tk.Tk):
             self._var_status.set(
                 f"Pronto — {len(resultado.sucesso)} certificado(s) na pasta de saída"
             )
+
+    def _preparar_envio(self, resultado: gerador.ResultadoGeracao) -> None:
+        """
+        Entrega o lote recém-gerado à aba de envio e grava `lista_envio.csv`
+        na pasta da execução (para retomar o envio em outro dia).
+        """
+        if not resultado.sucesso or not resultado.pasta:
+            return
+        config = self._config_ultima_geracao
+        palestra = ((config.dados_evento or {}).get("palestra", "") if config else "").strip()
+        itens = envio.itens_de_resultado(resultado.sucesso, palestra_evento=palestra)
+        try:
+            envio.salvar_lista(resultado.pasta, itens)
+        except OSError as erro:
+            self._log(f"Não foi possível gravar a lista de envio: {erro}", nivel="aviso")
+        self._aba_envio.definir_execucao(Path(resultado.pasta), itens)
+        self._log("Para mandar os certificados por e-mail, use a aba 'Enviar por e-mail'.")
 
     def _ao_cancelar_geracao(self, quantidade: int) -> None:
         """
@@ -5251,6 +5278,15 @@ class Aplicacao(tk.Tk):
 
     def _ao_fechar(self) -> None:
         """Confirma o encerramento, salva os dados do evento e destrói a janela."""
+        if self._aba_envio.ocupada:
+            if not messagebox.askyesno(
+                "Envio em andamento",
+                "Há e-mails sendo enviados. Sair mesmo assim?\n\n"
+                "O que já saiu está no send_log.csv; ao enviar de novo esta "
+                "execução, quem já recebeu é pulado.",
+            ):
+                return
+            self._aba_envio.cancelar()
         if not (self._gerando or self._carregando_planilha):
             self._salvar_config_evento()
             self.destroy()

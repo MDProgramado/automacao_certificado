@@ -78,6 +78,27 @@ Maria Clara Fernandes de Albuquerque Nascimento,maria@exemplo.com,Química e Art
 - [ ] A pasta extraída do programa está igual à anotada no início.
 - [ ] `%TEMP%` não tem pastas `_MEI*` nem `preview-*` criadas pelo programa.
 
+## Envio por e-mail (use só contas e endereços de teste seus)
+
+- [ ] Troque os e-mails da planilha de teste por endereços SEUS (ex.:
+      `seuemail+ana@gmail.com`, `seuemail+beto@gmail.com`).
+- [ ] Aba **Enviar por e-mail** → "Escolher credentials.json..." → "Autorizar
+      conta Google": o navegador abre; a tela pede só "Enviar e-mail em seu
+      nome"; ao concluir, a aba mostra "✓ Conta Google autorizada".
+- [ ] O token aparece no Gerenciador de Credenciais do Windows
+      ("GeradorCertificados") e não há `token_gmail.json` na pasta do
+      programa.
+- [ ] "Enviar teste para mim": chega `[TESTE] ...` com o PDF, acentos certos
+      no assunto, no corpo e no nome do anexo.
+- [ ] "Enviar N e-mail(s)": a confirmação mostra a quantidade e o remetente;
+      chegam os e-mails; `send_log.csv` na pasta da execução tem uma linha
+      `enviado` por pessoa.
+- [ ] Clicar "Enviar" de novo: 0 pendentes (todos pulados).
+- [ ] Fechar o programa, reabrir, "Abrir outra execução..." na mesma pasta:
+      a contagem mostra os já enviados.
+- [ ] "Cancelar" durante um lote maior para depois do e-mail em andamento.
+- [ ] "Desconectar" apaga a autorização; o próximo envio pede o navegador.
+
 ## Desinstalar
 
 - [ ] Apagar a pasta do programa e `%APPDATA%\GeradorCertificados\` remove

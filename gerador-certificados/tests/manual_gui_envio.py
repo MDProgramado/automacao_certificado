@@ -1,0 +1,94 @@
+"""
+Verificação manual da aba "Enviar por e-mail" (abre uma janela Tk).
+
+NENHUM e-mail real é enviado: `envio.obter_credenciais` e
+`envio.construir_servico` são trocados por um serviço falso, e as caixas de
+diálogo são respondidas automaticamente. Não captura a tela.
+
+    python -m tests.manual_gui_envio
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+import tkinter as tk
+from tkinter import messagebox
+
+from tests import _ambiente  # noqa: F401  (antes de src)
+
+from src import envio
+from src.envio import ItemEnvio
+from src.gui_envio import AbaEnvio
+from tests.test_envio import PDF_FALSO, ServicoFalso, _decodificar
+
+
+def main() -> int:
+    pasta = _ambiente.PASTA_DADOS / "saida" / "2030-01-01_1000_manual"
+    pasta.mkdir(parents=True, exist_ok=True)
+    itens = []
+    for nome, email in (("Ana Souza", "ana@exemplo.com"), ("Beto Lima", "beto@exemplo.com"), ("Carla", "")):
+        arquivo = pasta / f"certificado_{nome.split()[0].lower()}.pdf"
+        arquivo.write_bytes(PDF_FALSO)
+        itens.append(ItemEnvio(nome, email, "Química & Arte", arquivo))
+    envio.salvar_lista(pasta, itens)
+    envio.caminho_credenciais().write_text('{"installed": {}}', encoding="utf-8")
+
+    servico = ServicoFalso()
+    envio.obter_credenciais = lambda **_: object()
+    envio.construir_servico = lambda _credenciais: servico
+    perguntas: list[str] = []
+    messagebox.askyesno = lambda titulo, texto, **_: perguntas.append(texto) or True
+    messagebox.showinfo = messagebox.showwarning = messagebox.showerror = lambda *a, **k: None
+
+    raiz = tk.Tk()
+    raiz.withdraw()
+    aba = AbaEnvio(raiz)
+    falhas: list[str] = []
+
+    if str(aba._botao_enviar.cget("state")) != "disabled":
+        falhas.append("sem execução, Enviar deveria estar desabilitado")
+    aba.definir_execucao(pasta, envio.carregar_lista(pasta))
+    if aba._botao_enviar.cget("text") != "Enviar 2 e-mail(s)":
+        falhas.append(f"botão: {aba._botao_enviar.cget('text')}")
+    aba._var_remetente.set("eu@exemplo.com")
+    aba._var_pausa.set(0.5)
+
+    def esperar_fim() -> None:
+        limite = time.time() + 20
+        while time.time() < limite:
+            raiz.update()
+            if not aba.ocupada:
+                return
+            time.sleep(0.05)
+        falhas.append("tarefa não terminou")
+
+    aba._enviar_teste()
+    esperar_fim()
+    if servico.destinatarios() != ["eu@exemplo.com"]:
+        falhas.append(f"teste foi para {servico.destinatarios()}")
+    elif not _decodificar(servico.enviadas[0])["Subject"].startswith("[TESTE]"):
+        falhas.append("assunto do teste sem [TESTE]")
+    if envio.ler_log(pasta):
+        falhas.append("o teste não pode entrar no send_log.csv")
+
+    aba._enviar()
+    esperar_fim()
+    if not perguntas or "eu@exemplo.com" not in perguntas[-1] or "Enviar 2 e-mail" not in perguntas[-1]:
+        falhas.append(f"confirmação sem contagem/remetente: {perguntas[-1:]}")
+    if servico.destinatarios()[1:] != ["ana@exemplo.com", "beto@exemplo.com"]:
+        falhas.append(f"lote foi para {servico.destinatarios()[1:]}")
+    if [l["status"] for l in envio.ler_log(pasta)] != ["enviado", "enviado"]:
+        falhas.append("send_log.csv incompleto")
+    if str(aba._botao_enviar.cget("state")) != "disabled" or "0 pendente" not in aba._var_contagem.get():
+        falhas.append(f"depois do lote: {aba._var_contagem.get()}")
+
+    raiz.destroy()
+    for falha in falhas:
+        print("FALHA:", falha)
+    print("OK" if not falhas else f"{len(falhas)} falha(s)")
+    return 1 if falhas else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
