@@ -38,7 +38,7 @@ Metadados
           "dpi_aproximado": 300
         }
 
-    **Schema v2** (blocos — parágrafos inline e linhas):
+    **Schema v2** (blocos — parágrafos inline, linhas e imagens):
         {
           "versao": 2,
           "blocos": {
@@ -57,6 +57,13 @@ Metadados
               "x": 421, "y": 520, "ancora": "center",
               "texto": "{cidade}, {data_emissao}",
               "fonte": "tiro", "tamanho": 12, "cor": "#000000"
+            },
+            "assinatura": {
+              "tipo": "imagem",
+              "caminho": "assinaturas/assinatura_coordenador.png",
+              "x": 421, "y": 400, "largura": 180,
+              "ancora": "center",
+              "opacidade": 1.0
             }
           }
         }
@@ -68,9 +75,9 @@ Metadados
 """
 
 import json
-import math
 import os
 import re
+import shutil
 import sys
 import warnings
 from dataclasses import dataclass, field
@@ -78,6 +85,10 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import pymupdf
+
+from . import marcadores as _marcadores
+from .armazenamento import obter_pasta_fontes, obter_pasta_modelos
+from .marcadores import Marcador
 
 # Extensão aceita como modelo base. Nesta arquitetura, só PDF.
 EXTENSOES_MODELO = (".pdf",)
@@ -123,7 +134,9 @@ FONTES_INTERNAS_PYMUPDF = frozenset({"helv", "tiro", "cour", "symb", "zadb"})
 # Extensões de fonte aceitas em `resolver_fonte`.
 EXTENSOES_FONTE = (".ttf", ".otf", ".ttc")
 
-# Caminho (relativo a templates/) para fontes personalizadas.
+# Nome da subpasta de fontes dentro da pasta de modelos. Mantido por
+# compatibilidade com mensagens antigas; a pasta real de fontes é a da pasta
+# de dados do usuário (ver `armazenamento.obter_pasta_fontes`).
 SUBPASTA_FONTES = "fontes"
 
 # Regex para ignorar arquivos ocultos (ponto no início do nome).
@@ -327,6 +340,35 @@ def _normalizar_alinhamento(alinhamento: Any) -> str:
     return "justify"  # padrão para parágrafos de certificado
 
 
+def _normalizar_mascara(cfg: Any) -> list[float] | None:
+    """
+    Normaliza a máscara opcional de um bloco (campo "mascara", schema v2).
+
+    A máscara é um retângulo `[x0, y0, x1, y1]` em pontos que o gerador
+    preenche de branco ANTES de escrever, servindo para apagar o texto
+    impresso do template naquela região — o caso clássico de um bloco "linha"
+    por cima de um placeholder como "[Nome e Cargo do Coordenador]".
+
+    O campo é OPCIONAL e a ausência é preservada: quando o JSON não traz
+    `mascara` (ou a traz inválida), a chave nem entra no bloco normalizado.
+    Preencher um default aqui apagaria arte do certificado sem ninguém pedir.
+
+    Args:
+        cfg: Dicionário de configuração do bloco.
+
+    Returns:
+        list[float] | None: Retângulo com 4 floats, ou None quando o campo
+        não existe ou não é uma lista/tupla de 4 números.
+    """
+    bruto = cfg.get("mascara")
+    if not isinstance(bruto, (list, tuple)) or len(bruto) < 4:
+        return None
+    try:
+        return [float(valor) for valor in bruto[:4]]
+    except (TypeError, ValueError):
+        return None
+
+
 def _normalizar_bloco_paragrafo(cfg: Any) -> dict[str, Any]:
     """
     Normaliza um bloco do tipo 'paragrafo' (schema v2).
@@ -335,6 +377,10 @@ def _normalizar_bloco_paragrafo(cfg: Any) -> dict[str, Any]:
     A ausência é preservada de propósito: o gerador usa a chave faltando como
     sinal para herdar fonte e cor do span do PDF original naquela região. Fillar
     um default aqui apagaria essa informação antes dela chegar ao gerador.
+
+    `mascara` (opcional) também só entra quando existe: retângulo a ser
+    pintado de branco no lugar do `retangulo`, para quem precisa apagar uma
+    área maior do que a caixa de texto — ver `_normalizar_mascara()`.
 
     Args:
         cfg: Dicionário de configuração do bloco.
@@ -367,6 +413,35 @@ def _normalizar_bloco_paragrafo(cfg: Any) -> dict[str, Any]:
     if _limpar_texto(cfg.get("cor")):
         bloco["cor"] = _normalizar_cor(cfg.get("cor"))
 
+    mascara = _normalizar_mascara(cfg)
+    if mascara is not None:
+        bloco["mascara"] = mascara
+
+    # Chaves opcionais dos modelos importados por marcadores (ver
+    # `src/marcadores.py`). Só entram quando existem: um JSON antigo continua
+    # exatamente como era.
+    if _limpar_texto(cfg.get("formato")).lower() == "html":
+        bloco["formato"] = "html"
+    if _limpar_texto(cfg.get("fonte_negrito")):
+        bloco["fonte_negrito"] = _limpar_texto(cfg.get("fonte_negrito"))
+    if cfg.get("linha_base") is not None:
+        bloco["linha_base"] = _numero(cfg.get("linha_base"), 0.0)
+    if cfg.get("escala_minima") is not None:
+        bloco["escala_minima"] = min(1.0, max(0.05, _numero(cfg.get("escala_minima"), 0.7)))
+    if cfg.get("serifada") is not None:
+        bloco["serifada"] = _booleano(cfg.get("serifada"))
+    areas = cfg.get("areas_remocao")
+    if isinstance(areas, (list, tuple)):
+        validas = []
+        for area in areas:
+            if isinstance(area, (list, tuple)) and len(area) >= 4:
+                try:
+                    validas.append([float(v) for v in area[:4]])
+                except (TypeError, ValueError):
+                    continue
+        if validas:
+            bloco["areas_remocao"] = validas
+
     return bloco
 
 
@@ -377,6 +452,10 @@ def _normalizar_bloco_linha(cfg: Any) -> dict[str, Any]:
 
     `fonte` e `cor` só entram no dicionário quando o JSON realmente os declara.
     Ver `_normalizar_bloco_paragrafo()` para o motivo.
+
+    `mascara` (opcional) só entra quando existe — ver `_normalizar_mascara()`.
+    É o campo que faz o bloco apagar o placeholder impresso do template (por
+    exemplo "[Nome e Cargo do Coordenador]") antes de escrever o texto novo.
 
     Args:
         cfg: Dicionário de configuração do bloco.
@@ -401,7 +480,47 @@ def _normalizar_bloco_linha(cfg: Any) -> dict[str, Any]:
     if _limpar_texto(cfg.get("cor")):
         bloco["cor"] = _normalizar_cor(cfg.get("cor"))
 
+    mascara = _normalizar_mascara(cfg)
+    if mascara is not None:
+        bloco["mascara"] = mascara
+
     return bloco
+
+
+def _normalizar_bloco_imagem(cfg: Any) -> dict[str, Any]:
+    """
+    Normaliza um bloco do tipo 'imagem' (schema v2).
+
+    É o bloco da assinatura (ou de qualquer logotipo) do certificado. O
+    caminho aceito é absoluto ou relativo à pasta de dados do usuário —
+    ver `armazenamento.obter_pasta_dados()` — e é preservado como está, sem
+    resolução aqui: quem resolve em tempo de geração é o gerador, porque o
+    mesmo JSON serve a qualquer máquina (o `.exe` de um colega não enxerga
+    o mesmo `C:\\` que a sua).
+
+    `opacidade` entra sempre no dicionário (padrão 1.0 = opaca) porque ela
+    não tem equivalente herdável: diferente de fonte e cor, o PDF original
+    não tem o que dizer sobre a transparência de uma imagem que não existe
+    nele.
+
+    Args:
+        cfg: Dicionário de configuração do bloco.
+
+    Returns:
+        dict[str, Any]: Bloco normalizado.
+    """
+    if not isinstance(cfg, dict):
+        cfg = {}
+
+    return {
+        "tipo": "imagem",
+        "caminho": _limpar_texto(cfg.get("caminho")),
+        "x": _numero(cfg.get("x"), 0.0),
+        "y": _numero(cfg.get("y"), 0.0),
+        "largura": max(1.0, _numero(cfg.get("largura"), 150.0)),
+        "ancora": _normalizar_ancora(cfg.get("ancora")),
+        "opacidade": min(1.0, max(0.0, _numero(cfg.get("opacidade"), 1.0))),
+    }
 
 
 def _normalizar_bloco(chave: str, cfg: Any) -> dict[str, Any]:
@@ -426,10 +545,12 @@ def _normalizar_bloco(chave: str, cfg: Any) -> dict[str, Any]:
         return _normalizar_bloco_paragrafo(cfg)
     if tipo == "linha":
         return _normalizar_bloco_linha(cfg)
+    if tipo == "imagem":
+        return _normalizar_bloco_imagem(cfg)
 
     raise ValueError(
         f"Tipo de bloco desconhecido em '{chave}': '{tipo}'. "
-        "Valores aceitos: 'paragrafo', 'linha'."
+        "Valores aceitos: 'paragrafo', 'linha', 'imagem'."
     )
 
 
@@ -754,22 +875,189 @@ def _pastas_fontes_sistema() -> list[Path]:
 # ---------------------------------------------------------------------------
 # API pública
 # ---------------------------------------------------------------------------
-def obter_pasta_templates() -> Path:
+def detectar_marcadores(caminho_pdf: str | Path) -> list["Marcador"]:
     """
-    Retorna o caminho da pasta `templates/` do projeto.
+    Encontra todos os marcadores "[...]" da página 1 do PDF.
+
+    Devolve, para cada marcador, a caixa (uma por linha, se ele estiver
+    quebrado em duas), a fonte, o tamanho, a cor, o parágrafo e as linhas a
+    que pertence, e o campo sugerido pelas palavras do marcador. A
+    implementação fica em `src/marcadores.py`.
+
+    Args:
+        caminho_pdf: PDF do certificado.
 
     Returns:
-        Path: Caminho absoluto da pasta de modelos.
-
-    Raises:
-        FileNotFoundError: Se a pasta não existir.
+        list[Marcador]: Marcadores em ordem de leitura (vazia se não houver).
     """
-    pasta = Path(__file__).resolve().parent.parent / "templates"
+    return _marcadores.detectar_marcadores(caminho_pdf)
 
-    if not pasta.is_dir():
-        raise FileNotFoundError(f"Pasta de templates não encontrada: {pasta}")
 
-    return pasta
+def salvar_config_por_marcadores(
+    caminho_pdf: str | Path,
+    mapeamento: dict[int, str] | None = None,
+    escala_minima: float = 0.7,
+    analise: "_marcadores.AnaliseModelo | None" = None,
+) -> str:
+    """
+    Gera e grava o JSON v2 do modelo a partir dos marcadores do PDF.
+
+    O JSON fica ao lado do PDF (mesmo nome, extensão `.json`); um JSON
+    anterior vai para `.json.bak`.
+
+    Args:
+        caminho_pdf: PDF do certificado (normalmente já na pasta de modelos).
+        mapeamento: `{índice do marcador: campo}`; ausentes = sugestão.
+        escala_minima: Piso da redução automática da fonte.
+        analise: Análise já feita do mesmo PDF (evita reler o arquivo).
+
+    Returns:
+        str: Caminho do JSON gravado.
+    """
+    caminho = Path(caminho_pdf)
+    config = _marcadores.criar_config_por_marcadores(caminho, mapeamento, escala_minima, analise)
+    caminho_json = caminho.with_suffix(".json")
+    if caminho_json.exists():
+        caminho_bak = caminho_json.with_suffix(".json.bak")
+        caminho_bak.unlink(missing_ok=True)
+        caminho_json.replace(caminho_bak)
+    with caminho_json.open("w", encoding="utf-8", newline="\n") as arquivo:
+        json.dump(config, arquivo, indent=2, ensure_ascii=False)
+        arquivo.write("\n")
+    return str(caminho_json)
+
+
+@dataclass
+class ResultadoOtimizacao:
+    """
+    Resultado de `otimizar_modelo`.
+
+    Atributos:
+        caminho: PDF do modelo (já otimizado, se valeu a pena).
+        antes / depois: Tamanhos em bytes.
+        backup: Cópia do original (`_original_<nome>.pdf`), ou None se nada mudou.
+        diferenca_media: Diferença média por canal de cor (0-255) entre as
+            páginas renderizadas em `dpi`, antes e depois.
+        imagens_reamostradas: Quantas imagens ficaram com menos pixels.
+    """
+
+    caminho: Path
+    antes: int
+    depois: int
+    backup: Path | None
+    diferenca_media: float
+    imagens_reamostradas: int
+
+    @property
+    def reducao(self) -> float:
+        """Fração economizada (0.8 = 80% menor)."""
+        return 1 - self.depois / self.antes if self.antes else 0.0
+
+
+def _diferenca_visual(original: Path, novo: Path, dpi: int) -> float:
+    with pymupdf.open(str(original)) as a, pymupdf.open(str(novo)) as b:
+        pa = a.load_page(0).get_pixmap(dpi=dpi, alpha=False)
+        pb = b.load_page(0).get_pixmap(dpi=dpi, alpha=False)
+    if (pa.width, pa.height) != (pb.width, pb.height):
+        return 255.0
+    sa, sb = pa.samples, pb.samples
+    passo = 7  # amostragem: suficiente para a média e 7x mais rápido
+    pares = list(zip(sa[::passo], sb[::passo]))
+    return sum(abs(x - y) for x, y in pares) / max(1, len(pares))
+
+
+def otimizar_modelo(
+    nome: str | Path,
+    dpi: int = 150,
+    qualidade: int = 85,
+    limite_diferenca: float = 2.0,
+) -> ResultadoOtimizacao:
+    """
+    Reduz o tamanho do PDF do modelo, UMA vez, reprocessando as imagens.
+
+    Imagens acima de `dpi` (efetivos na página) são reamostradas para `dpi`;
+    todas são recomprimidas em JPEG com `qualidade`. Texto, vetores e o JSON
+    do modelo não mudam (as coordenadas são em pontos).
+
+    Segurança:
+        - O original vira `_original_<nome>.pdf` na mesma pasta (o "_" o
+          esconde da lista de modelos); se esse nome já existe (outra
+          otimização, de um PDF importado antes com o mesmo nome), vira
+          `_original_<nome>_2.pdf`, e assim por diante. Nada é apagado.
+        - Se o arquivo não ficar menor, ou se a diferença visual média em
+          `dpi` passar de `limite_diferenca`, o modelo fica como estava.
+
+    Args:
+        nome: Nome do modelo ou caminho do PDF.
+        dpi: Resolução-alvo das imagens (150 = boa para tela e impressão comum).
+        qualidade: Qualidade JPEG (0-100).
+        limite_diferenca: Diferença média máxima aceita (0-255 por canal).
+
+    Returns:
+        ResultadoOtimizacao: Tamanhos antes/depois e diferença visual.
+    """
+    caminho = _resolver_nome_modelo(nome, obter_pasta_templates(), ignorar_temporarios=False)
+    antes = caminho.stat().st_size
+    temporario = caminho.with_name(f"_otimizando_{caminho.name}")
+    try:
+        with pymupdf.open(str(caminho)) as documento:
+            pixels_antes = [img[2] * img[3] for img in documento.load_page(0).get_images(full=True)]
+            documento.rewrite_images(
+                dpi_threshold=int(dpi * 1.1), dpi_target=dpi, quality=qualidade
+            )
+            pixels_depois = [img[2] * img[3] for img in documento.load_page(0).get_images(full=True)]
+            documento.save(str(temporario), garbage=4, deflate=True)
+        depois = temporario.stat().st_size
+        diferenca = _diferenca_visual(caminho, temporario, dpi)
+        reamostradas = sum(1 for a, b in zip(pixels_antes, pixels_depois) if b < a)
+
+        if depois >= antes or diferenca > limite_diferenca:
+            return ResultadoOtimizacao(caminho, antes, antes, None, diferenca, 0)
+
+        # O arquivo atual SEMPRE vira backup, com um nome ainda livre: um
+        # `_original_` antigo pode ser de outro PDF (o modelo foi importado
+        # de novo com o mesmo nome), e apagar o atual perderia o original.
+        backup = _caminho_backup(caminho)
+        shutil.copy2(caminho, backup)
+        try:
+            temporario.replace(caminho)
+        except OSError:
+            # Modelo aberto por outro programa: fica como estava.
+            backup.unlink(missing_ok=True)
+            raise
+        return ResultadoOtimizacao(caminho, antes, depois, backup, diferenca, reamostradas)
+    finally:
+        temporario.unlink(missing_ok=True)
+
+
+def _caminho_backup(caminho: Path) -> Path:
+    """`_original_<nome>.pdf`, ou `_original_<nome>_2.pdf`, ... se já existir."""
+    backup = caminho.with_name(f"_original_{caminho.name}")
+    indice = 2
+    while backup.exists():
+        backup = caminho.with_name(f"_original_{caminho.stem}_{indice}{caminho.suffix}")
+        indice += 1
+    return backup
+
+
+def obter_pasta_templates() -> Path:
+    """
+    Retorna a pasta de modelos do usuário.
+
+    Nome antigo mantido porque é o termo que todo o resto do código já usa.
+    A pasta em si é a `modelos/` dentro da pasta de dados do usuário
+    (`armazenamento.obter_pasta_modelos()`), e não mais a `templates/` do
+    projeto: num `.exe` empacotado com PyInstaller aquela pasta é somente
+    leitura e some a cada execução.
+
+    A pasta é sempre criada, então este função não levanta
+    `FileNotFoundError`. Os modelos chegam nela pela importação feita na
+    interface ou pela migração automática do primeiro start.
+
+    Returns:
+        Path: Caminho absoluto da pasta de modelos, já criada.
+    """
+    return obter_pasta_modelos()
 
 
 def criar_config_padrao(nome: str, largura: float, altura: float) -> dict[str, Any]:
@@ -1172,8 +1460,9 @@ def resolver_fonte(nome_logico: str) -> str:
         - Nome interno do PyMuPDF ("helv", "tiro", "cour", "symb", "zadb"),
           devolvido como está (minúsculo).
         - Caminho absoluto `.ttf`/`.otf`/`.ttc`, validado quanto à existência.
-        - Nome lógico de fonte ("arial", "DejaVuSans"), procurado primeiro em
-          `templates/fontes/` e depois nas fontes do sistema.
+        - Nome lógico de fonte ("arial", "DejaVuSans"), procurado primeiro na
+          pasta `fontes/` da pasta de dados do usuário e depois nas fontes do
+          sistema.
 
     Args:
         nome_logico: Valor do campo "fonte".
@@ -1205,8 +1494,8 @@ def resolver_fonte(nome_logico: str) -> str:
     base = caminho_relativo.stem.lower()
     sufixo = caminho_relativo.suffix.lower()
 
-    # 3) Pasta de fontes do projeto.
-    pasta_fontes = obter_pasta_templates() / SUBPASTA_FONTES
+    # 3) Pasta de fontes do usuário.
+    pasta_fontes = obter_pasta_fontes()
     if pasta_fontes.is_dir():
         for arquivo in sorted(pasta_fontes.rglob("*")):
             if not arquivo.is_file():
@@ -1239,7 +1528,7 @@ def resolver_fonte(nome_logico: str) -> str:
         f"Fonte não encontrada: '{nome}'\n"
         f"Tentado como fonte interna do PyMuPDF: {', '.join(sorted(FONTES_INTERNAS_PYMUPDF))}\n"
         f"Tentado como caminho relativo/absoluto: {nome}\n"
-        f"Tentado em templates/{SUBPASTA_FONTES}/\n"
+        f"Tentado na pasta de fontes do usuário: {pasta_fontes}\n"
         f"Tentado nas fontes do sistema: {tentados}"
     )
 
@@ -1459,238 +1748,3 @@ def _criar_campos_padrao_v1(largura: float, altura: float) -> dict[str, dict[str
     }
 
     return {chave: _normalizar_campo(cfg) for chave, cfg in campos.items()}
-
-
-# ---------------------------------------------------------------------------
-# Teste manual
-# ---------------------------------------------------------------------------
-def _criar_pdf_de_teste(caminho: Path, largura: float = 842.0, altura: float = 595.0) -> None:
-    """
-    Cria um PDF sintético de uma página para os testes.
-
-    Args:
-        caminho: Caminho do arquivo a ser criado.
-        largura: Largura da página em pontos (A4 paisagem = 842).
-        altura: Altura da página em pontos (A4 paisagem = 595).
-    """
-    documento = pymupdf.open()
-    try:
-        pagina = documento.new_page(width=largura, height=altura)
-
-        # Moldura para dar noção de "template".
-        pagina.draw_rect(pymupdf.Rect(20, 20, largura - 20, altura - 20), color=(0.6, 0.6, 0.6), width=2)
-        pagina.insert_text((largura / 2 - 60, 90), "CERTIFICADO", fontname="hebo", fontsize=28, color=(0.1, 0.1, 0.1))
-
-        documento.save(str(caminho))
-    finally:
-        documento.close()
-
-
-def _criar_pdf_com_texto(
-    caminho: Path,
-    texto: str,
-    retangulo: list[float],
-    largura: float = 842.0,
-    altura: float = 595.0,
-) -> None:
-    """
-    Cria um PDF sintético com um textbox inserido em um retângulo conhecido.
-
-    Usado pelo bloco de teste para validar `detectar_retangulo_paragrafo`.
-
-    Args:
-        caminho: Caminho do arquivo a ser criado.
-        texto: Texto a inserir via `insert_textbox`.
-        retangulo: [x0, y0, x1, y1] do textbox em pontos.
-        largura: Largura da página em pontos.
-        altura: Altura da página em pontos.
-    """
-    documento = pymupdf.open()
-    try:
-        pagina = documento.new_page(width=largura, height=altura)
-        rect = pymupdf.Rect(retangulo[0], retangulo[1], retangulo[2], retangulo[3])
-        pagina.insert_textbox(rect, texto, fontname="tiro", fontsize=12, color=(0, 0, 0))
-        documento.save(str(caminho))
-    finally:
-        documento.close()
-
-
-def _main_de_teste() -> None:
-    """Executa os testes das funções principais deste módulo."""
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-
-    pasta_templates = obter_pasta_templates()
-    caminho_pdf = pasta_templates / "_teste.pdf"
-    caminho_json = pasta_templates / "_teste.json"
-    caminho_bak = pasta_templates / "_teste.json.bak"
-    caminho_pdf_rect = pasta_templates / "_teste_rect.pdf"
-
-    try:
-        _criar_pdf_de_teste(caminho_pdf)
-
-        print("=" * 70)
-        print("1) listar_modelos()")
-        modelos = listar_modelos()
-        print(f"   Encontrados: {modelos}")
-        print("   (padrão: arquivos '_teste*' são ocultos por serem temporários)")
-
-        modelos_com_temp = listar_modelos(ignorar_temporarios=False)
-        print(f"   Incluindo temporários: {modelos_com_temp}")
-        assert "_teste.pdf" in modelos_com_temp, "listar_modelos() deveria conter '_teste.pdf'"
-        assert "_teste.pdf" not in modelos, "'_teste.pdf' deveria estar oculto por padrão"
-
-        print("-" * 70)
-        print("2) carregar_modelo('_teste') — sem JSON → deve gerar v2 padrão")
-        modelo = carregar_modelo("_teste")
-        print(f"   Modelo: {modelo}")
-        print(f"   Dimensões: {modelo.largura:g}x{modelo.altura:g} pt")
-        print(f"   Páginas: {modelo.paginas}")
-        print(f"   DPI declarado: {modelo.dpi_aproximado}")
-        print(f"   Metadados padrão: {modelo.metadados_padrao}")
-        print(f"   Versão do schema: {modelo.versao}")
-        print(f"   Blocos: {sorted(modelo.blocos)}")
-        assert modelo.metadados_padrao is True
-        assert modelo.versao == 2
-        assert "corpo" in modelo.blocos
-        assert abs(modelo.largura - 842) < 1 and abs(modelo.altura - 595) < 1
-
-        bloco_corpo = modelo.blocos["corpo"]
-        print(f"   Bloco 'corpo': tipo={bloco_corpo['tipo']} retangulo={bloco_corpo['retangulo']}")
-        assert bloco_corpo["tipo"] == "paragrafo"
-        assert bloco_corpo["alinhamento"] == "justify"
-        assert bloco_corpo["fonte"] == "tiro"
-
-        print("-" * 70)
-        print("3) salvar_config_modelo() → deve serializar v2")
-        caminho_gravado = salvar_config_modelo(modelo)
-        print(f"   JSON: {caminho_gravado}")
-        assert Path(caminho_gravado).exists()
-
-        with open(caminho_gravado, "r", encoding="utf-8") as fj:
-            dados_gravados = json.load(fj)
-        assert dados_gravados.get("versao") == 2, "JSON salvo deve ter 'versao': 2"
-        assert "blocos" in dados_gravados, "JSON salvo deve ter 'blocos'"
-        print(f"   Chaves no JSON: {sorted(dados_gravados)}")
-
-        print("-" * 70)
-        print("4) carregar_modelo('_teste') — com JSON v2")
-        modelo_json = carregar_modelo("_teste")
-        print(f"   Modelo: {modelo_json}")
-        print(f"   Metadados padrão: {modelo_json.metadados_padrao}")
-        print(f"   Versão do schema: {modelo_json.versao}")
-        print(f"   Lê o JSON: {modelo_json.tem_config_json}")
-        assert modelo_json.metadados_padrao is False
-        assert modelo_json.versao == 2
-
-        print("-" * 70)
-        print("5) gerar_preview()")
-        preview = gerar_preview(modelo_json, largura_max=800)
-        print(f"   Preview: {preview.mode} {preview.width}x{preview.height} px")
-        assert preview.width <= 800, "o preview não deveria ultrapassar largura_max"
-
-        # Regressão do DPI: a página tem 842x595 pt, então 400 px de largura
-        # pedem dpi = (400/842)*72 ≈ 34. Sem o "* 72" o preview saía minúsculo.
-        largura_400 = gerar_preview(modelo_json, largura_max=400)
-        print(f"   Preview 400 px: {largura_400.width}x{largura_400.height} px")
-        assert 380 <= largura_400.width <= 420, (
-            f"largura fora da faixa esperada: {largura_400.width} px"
-        )
-
-        # Com altura_max, o DPI cai para que a altura também caiba.
-        altura_300 = gerar_preview(modelo_json, largura_max=400, altura_max=300)
-        print(f"   Preview 400x300: {altura_300.width}x{altura_300.height} px")
-        assert altura_300.height <= 300, (
-            f"altura ultrapassou altura_max: {altura_300.height} px"
-        )
-        assert altura_300.height < altura_300.width, "a proporção da página foi invertida"
-
-        # Aqui a ALTURA é que aperta: 800 px de largura pediriam ~68 dpi (altura
-        # de 562 px), mas 300 px de altura cortam para ~36 dpi (~421x297 px).
-        altura_limite = gerar_preview(modelo_json, largura_max=800, altura_max=300)
-        print(f"   Preview 800x300: {altura_limite.width}x{altura_limite.height} px")
-        assert altura_limite.height <= 300, (
-            f"altura ultrapassou altura_max: {altura_limite.height} px"
-        )
-        assert altura_limite.width < 800, "altura_max deveria ter reduzido a largura também"
-
-        # O cálculo em si, isolado, para documentar a conta dos 72.
-        assert math.isclose(
-            _calcular_dpi_preview(842, 595, 400), (400 / 842) * 72
-        ), "o DPI deveria ser (largura_max / largura_pt) * 72"
-        assert math.isclose(
-            _calcular_dpi_preview(842, 595, 400, altura_max=300),
-            min(400 / 842, 300 / 595) * 72,
-        )
-        assert _calcular_dpi_preview(842, 595, 999_999) == DPI_MAXIMO_PREVIEW, "teto de DPI"
-        assert _calcular_dpi_preview(842, 595, 1) == DPI_MINIMO_PREVIEW, "piso de DPI"
-
-        # O guarda-corpo dispara quando o cálculo quebra de novo.
-        try:
-            _calcular_dpi_preview(0, 595, 400)
-            assert False, "Deveria ter levantado ValueError para largura 0"
-        except ValueError:
-            print("   ValueError esperado para página de largura 0: OK")
-        print("   DPI, teto, piso e proporção dentro do esperado.")
-
-        print("-" * 70)
-        print("6) trocar_modelo('_teste', '_teste')")
-        with warnings.catch_warnings(record=True) as avisos:
-            warnings.simplefilter("always")
-            modelo_trocado = trocar_modelo("_teste", "_teste")
-        print(f"   Modelo: {modelo_trocado}")
-        print(f"   Avisos: {len(avisos)}")
-        for aviso in avisos:
-            print(f"     - {aviso.category.__name__}: {aviso.message}")
-        assert not avisos, "trocar o modelo por ele mesmo não deveria gerar avisos"
-
-        print("-" * 70)
-        print("7) resolver_fonte()")
-        for nome in ("helv", "tiro", "COUR", "arial", "fonte_inexistente_zzz"):
-            try:
-                print(f"   {nome!r:24} -> {resolver_fonte(nome)}")
-            except FileNotFoundError:
-                print(f"   {nome!r:24} -> FileNotFoundError")
-
-        print("-" * 70)
-        print("8) detectar_retangulo_paragrafo() — valida bbox")
-        TOLERANCIA_PT = 3.0
-        texto_inserido = "Certificamos a participacao no evento de teste"
-        retangulo_original = [100.0, 150.0, 600.0, 220.0]
-
-        _criar_pdf_com_texto(caminho_pdf_rect, texto_inserido, retangulo_original)
-
-        # Busca apenas pela primeira palavra para garantir match.
-        trecho_busca = "Certificamos"
-        retangulo_detectado = detectar_retangulo_paragrafo(caminho_pdf_rect, trecho_busca)
-        print(f"   Retângulo original  : {retangulo_original}")
-        print(f"   Retângulo detectado : {retangulo_detectado}")
-
-        # O bbox detectado deve estar dentro do retângulo original (com tolerância).
-        assert retangulo_detectado[0] >= retangulo_original[0] - TOLERANCIA_PT, \
-            f"x0 detectado ({retangulo_detectado[0]:.1f}) fora da tolerância"
-        assert retangulo_detectado[1] >= retangulo_original[1] - TOLERANCIA_PT, \
-            f"y0 detectado ({retangulo_detectado[1]:.1f}) fora da tolerância"
-        assert retangulo_detectado[2] <= retangulo_original[2] + TOLERANCIA_PT, \
-            f"x1 detectado ({retangulo_detectado[2]:.1f}) fora da tolerância"
-        assert retangulo_detectado[3] <= retangulo_original[3] + TOLERANCIA_PT, \
-            f"y1 detectado ({retangulo_detectado[3]:.1f}) fora da tolerância"
-
-        print("   Coordenadas dentro da tolerância de 3 pt. OK!")
-
-        # Teste com ValueError esperado.
-        try:
-            detectar_retangulo_paragrafo(caminho_pdf_rect, "trecho_inexistente_xyz_abc")
-            assert False, "Deveria ter levantado ValueError"
-        except ValueError as e:
-            print(f"   ValueError esperado ao buscar trecho inexistente: OK")
-
-        print("=" * 70)
-        print("OK: todos os testes passaram.")
-    finally:
-        for arquivo in (caminho_pdf, caminho_json, caminho_bak, caminho_pdf_rect):
-            arquivo.unlink(missing_ok=True)
-
-
-if __name__ == "__main__":
-    _main_de_teste()

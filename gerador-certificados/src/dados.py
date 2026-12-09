@@ -136,6 +136,18 @@ SEPARADORES_NOME = re.compile(r"([\s\-'’`])")
 # Colapsam o espaço em branco entre tokens (nomes com digitação irregular).
 ESPACOS_IRREGULARES = re.compile(r"\s+")
 
+# Validação simples de e-mail: algo@algo.dominio, sem espaços. Não tenta ser
+# completa (RFC 5322); serve para pegar erro de digitação na planilha.
+EMAIL_VALIDO = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s.]{2,}$")
+
+# Coluna interna criada por `tratar_dados` com o nome como veio da planilha
+# (antes da padronização). O prefixo "__" deixa a coluna fora da busca de
+# `localizar_coluna`, para nunca ser confundida com a coluna de nome real.
+COLUNA_NOME_ORIGINAL = "__nome_original"
+
+# Prefixo das colunas internas ignoradas por `localizar_coluna`.
+PREFIXO_COLUNA_INTERNA = "__"
+
 
 @dataclass
 class Participante:
@@ -151,6 +163,9 @@ class Participante:
     nome: str
     email: str = ""
     dados_brutos: dict[str, Any] = field(default_factory=dict)
+    # Coluna de palestra em `dados_brutos`, quando conhecida (preenchida por
+    # `from_row`). None = descobrir pelos rótulos na hora de ler.
+    coluna_palestra: str | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_row(
@@ -195,16 +210,39 @@ class Participante:
         nome = _limpar_texto(serie[mapa["nome"]]) if mapa.get("nome") else ""
         email = _limpar_texto(serie[mapa["email"]]) if mapa.get("email") else ""
 
-        return cls(nome=nome, email=email, dados_brutos=serie.to_dict())
+        return cls(
+            nome=nome,
+            email=email,
+            dados_brutos=serie.to_dict(),
+            coluna_palestra=mapa.get("palestra"),
+        )
 
     @property
     def palestra(self) -> str:
-        """Palestra informada pelo participante (string vazia se não houver)."""
-        for chave in COLUNAS_PALESTRA_CANDIDATAS:
-            for valor in self.dados_brutos.values():
-                if isinstance(valor, str) and _normalizar(valor) == chave:
-                    return valor.strip()
-        return ""
+        """
+        Palestra da linha do participante (string vazia se não houver).
+
+        Lê a coluna de palestra localizada por `localizar_coluna` (a mesma
+        regra usada no tratamento da planilha). O marcador `__UNICA__`, que
+        `tratar_dados` grava quando a planilha não tem coluna de palestra,
+        significa "sem palestra por pessoa" e devolve "": o nome da palestra
+        vem então dos dados do evento.
+        """
+        coluna = self.coluna_palestra
+        if coluna is None or coluna not in self.dados_brutos:
+            if not self.dados_brutos:
+                return ""
+            try:
+                coluna = localizar_coluna(
+                    pd.DataFrame(columns=list(self.dados_brutos)), COLUNAS_PALESTRA_CANDIDATAS
+                )
+            except ValueError:
+                return ""
+            if coluna is None:
+                return ""
+
+        valor = _limpar_texto(self.dados_brutos.get(coluna))
+        return "" if valor == PALESTRA_UNICA else valor
 
     def __str__(self) -> str:
         return f"{self.nome} <{self.email}>" if self.email else self.nome
@@ -373,6 +411,37 @@ def _nome_proprio(nome: str) -> str:
     return " ".join(saida)
 
 
+def nome_proprio(nome: str) -> str:
+    """
+    Versão pública de `_nome_proprio`: "JOÃO DA SILVA" -> "João da Silva".
+
+    Args:
+        nome: Nome em qualquer caixa.
+
+    Returns:
+        str: Nome padronizado.
+    """
+    return _nome_proprio(nome)
+
+
+def nome_sem_padronizar(nome: Any) -> str:
+    """Nome como veio, só sem espaços sobrando: "  ana   souza " -> "ana souza"."""
+    return ESPACOS_IRREGULARES.sub(" ", _limpar_texto(nome)).strip()
+
+
+def email_valido(email: Any) -> bool:
+    """
+    Diz se o e-mail tem o formato básico `usuario@dominio.ext`.
+
+    Args:
+        email: Texto do e-mail.
+
+    Returns:
+        bool: True quando o formato é aceitável.
+    """
+    return bool(EMAIL_VALIDO.match(_limpar_texto(email)))
+
+
 def _decodificar(conteudo: bytes) -> tuple[str, str]:
     """
     Decodifica os bytes do arquivo usando os encodings do Google Forms.
@@ -441,26 +510,33 @@ def _remover_duplicatas(
     dataframe: pd.DataFrame,
     coluna_email: str,
     coluna_palestra: str | None,
+    coluna_nome: str | None = None,
 ) -> pd.DataFrame:
     """
     Remove registros repetidos, mantendo a primeira ocorrência.
 
-    A chave de duplicidade é o par (e-mail, palestra), para que a mesma pessoa
-    possa receber certificados de palestras diferentes.
+    A chave de duplicidade é (e-mail, palestra) e, quando `coluna_nome` é
+    dada, também o nome (comparado sem acentos nem caixa). Assim só sai a
+    MESMA pessoa inscrita duas vezes; duas pessoas diferentes que dividem um
+    e-mail (irmãos, um e-mail institucional) ficam as duas, e a tela de
+    revisão avisa do e-mail repetido.
 
     Args:
         dataframe: DataFrame já tratado.
         coluna_email: Nome da coluna de e-mail.
         coluna_palestra: Nome da coluna de palestra, ou None se não existir.
+        coluna_nome: Nome da coluna de nome, ou None (comportamento antigo).
 
     Returns:
         pd.DataFrame: DataFrame sem duplicidades.
     """
-    chaves = [coluna_email]
+    chaves = pd.DataFrame({"email": dataframe[coluna_email].map(_limpar_texto).str.lower()})
     if coluna_palestra:
-        chaves.append(coluna_palestra)
+        chaves["palestra"] = dataframe[coluna_palestra].map(_limpar_texto)
+    if coluna_nome:
+        chaves["nome"] = dataframe[coluna_nome].map(_normalizar)
 
-    return dataframe.loc[~dataframe.duplicated(subset=chaves, keep="first")]
+    return dataframe.loc[~chaves.duplicated(keep="first").to_numpy()]
 
 
 def _mascara_presenca(dataframe: pd.DataFrame) -> tuple[pd.Series, str | None]:
@@ -552,7 +628,11 @@ def localizar_coluna(dataframe: pd.DataFrame, candidatos: Any) -> str | None:
     if not candidatos:
         return None
 
-    mapa = {normalizar_coluna(coluna): coluna for coluna in dataframe.columns}
+    mapa = {
+        normalizar_coluna(coluna): coluna
+        for coluna in dataframe.columns
+        if not str(coluna).startswith(PREFIXO_COLUNA_INTERNA)
+    }
 
     # Match exato
     for candidata in candidatos:
@@ -599,8 +679,8 @@ def carregar_csv(caminho_csv: str | Path) -> pd.DataFrame:
     Carrega a planilha de participantes exportada do Google Forms.
 
     Tenta os encodings `utf-8-sig`, `utf-8` e `latin-1`, nessa ordem, e se o
-    pandas accusing erro de separador, refaz a leitura usando `sep=";"` —
-    caso comum emстеplanilhas exportadas em locale pt-BR.
+    pandas acusar erro de separador, refaz a leitura usando `sep=";"` —
+    caso comum em planilhas exportadas em locale pt-BR.
 
     Nenhuma limpeza é aplicada aqui: o DataFrame é devolvido como saiu do CSV.
 
@@ -634,7 +714,7 @@ def carregar_csv(caminho_csv: str | Path) -> pd.DataFrame:
         dataframe = pd.read_csv(io.StringIO(texto))
     except pd.errors.EmptyDataError as erro:
         raise ValueError(f"O arquivo está vazio (apenas cabeçalho ou nada): {caminho}") from erro
-    except pd.errors.ParserError as erro:
+    except pd.errors.ParserError:
         # Provável CSV com separador ponto e vírgula: nova tentativa.
         try:
             dataframe = pd.read_csv(io.StringIO(texto), sep=";")
@@ -656,18 +736,26 @@ def carregar_csv(caminho_csv: str | Path) -> pd.DataFrame:
     return dataframe
 
 
-def tratar_dados(dataframe: pd.DataFrame) -> pd.DataFrame:
+def tratar_dados(
+    dataframe: pd.DataFrame,
+    padronizar_nomes: bool = True,
+    manter_sem_email: bool = False,
+) -> pd.DataFrame:
     """
     Limpa e padroniza a planilha antes da geração dos certificados.
 
     Regras aplicadas, nesta ordem:
         - Remove colunas totalmente vazias.
         - Aplica `strip` nas colunas de texto.
-        - Padroniza nomes com title case, preservando partículas minúsculas.
+        - Guarda o nome como veio em `__nome_original` (para a revisão).
+        - Padroniza nomes com title case, preservando partículas minúsculas
+          (só com `padronizar_nomes=True`, o padrão).
         - Normaliza o e-mail para minúsculas.
         - Se a coluna de palestra não existir, cria '_palestra' com '__UNICA__'.
-        - Remove linhas sem nome ou sem e-mail.
-        - Remove duplicidades por (e-mail, palestra), mantendo a primeira.
+        - Remove linhas sem nome e, salvo `manter_sem_email=True`, sem e-mail.
+        - Remove a MESMA pessoa repetida (nome + e-mail + palestra). Pessoas
+          diferentes com o mesmo e-mail ficam: quem avisa é a revisão.
+          A quantidade removida fica em `resultado.attrs["duplicatas_removidas"]`.
 
     A filtragem por presença NÃO acontece aqui: esse é o papel de
     `validar_participantes`.
@@ -684,6 +772,9 @@ def tratar_dados(dataframe: pd.DataFrame) -> pd.DataFrame:
 
     Args:
         dataframe: DataFrame retornado por `carregar_csv`.
+        padronizar_nomes: Aplica `nome_proprio` à coluna de nome.
+        manter_sem_email: Mantém as linhas sem e-mail (a revisão as mostra
+            como "sem e-mail" para correção).
 
     Returns:
         pd.DataFrame: Novo DataFrame tratado.
@@ -698,6 +789,19 @@ def tratar_dados(dataframe: pd.DataFrame) -> pd.DataFrame:
 
     coluna_nome = localizar_coluna(dados_limpos, COLUNAS_NOME_CANDIDATAS)
     coluna_email = localizar_coluna(dados_limpos, COLUNAS_EMAIL_CANDIDATAS)
+
+    if coluna_email is None:
+        # A coluna de e-mail existe, mas ninguém a preencheu: a remoção de
+        # colunas vazias a tirou. Ela volta (vazia) para que as pessoas
+        # apareçam como "sem e-mail" na revisão, em vez de a planilha inteira
+        # ser recusada por "falta a coluna de e-mail".
+        try:
+            coluna_vazia = localizar_coluna(dataframe, COLUNAS_EMAIL_CANDIDATAS)
+        except ValueError:
+            coluna_vazia = None
+        if coluna_vazia is not None:
+            dados_limpos[coluna_vazia] = ""
+            coluna_email = coluna_vazia
 
     disponiveis = ", ".join(str(c) for c in dados_limpos.columns)
 
@@ -720,16 +824,24 @@ def tratar_dados(dataframe: pd.DataFrame) -> pd.DataFrame:
         dados_limpos[COLUNA_PALESTRA_UNICA] = PALESTRA_UNICA
         coluna_palestra = COLUNA_PALESTRA_UNICA
 
-    dados_limpos[coluna_nome] = dados_limpos[coluna_nome].map(_nome_proprio)
+    dados_limpos[COLUNA_NOME_ORIGINAL] = dados_limpos[coluna_nome].map(nome_sem_padronizar)
+    padronizar = _nome_proprio if padronizar_nomes else nome_sem_padronizar
+    dados_limpos[coluna_nome] = dados_limpos[coluna_nome].map(padronizar)
     dados_limpos[coluna_email] = dados_limpos[coluna_email].map(_limpar_texto).str.lower()
 
     # Descarta registros sem identificação suficiente para emitir o certificado.
-    tem_identificacao = dados_limpos[coluna_nome].ne("") & dados_limpos[coluna_email].ne("")
+    tem_identificacao = dados_limpos[coluna_nome].ne("")
+    if not manter_sem_email:
+        tem_identificacao &= dados_limpos[coluna_email].ne("")
     dados_limpos = dados_limpos.loc[tem_identificacao]
 
-    dados_limpos = _remover_duplicatas(dados_limpos, coluna_email, coluna_palestra)
+    antes = len(dados_limpos)
+    dados_limpos = _remover_duplicatas(dados_limpos, coluna_email, coluna_palestra, coluna_nome)
+    removidas = antes - len(dados_limpos)
 
-    return dados_limpos.reset_index(drop=True)
+    resultado = dados_limpos.reset_index(drop=True)
+    resultado.attrs["duplicatas_removidas"] = removidas
+    return resultado
 
 
 def validar_participantes(
@@ -892,181 +1004,3 @@ def resumo_por_palestra(dataframe: pd.DataFrame) -> pd.DataFrame:
     )
 
     return agrupado[list(COLUNAS_RESUMO)]
-
-
-# ---------------------------------------------------------------------------
-# Teste manual
-# ---------------------------------------------------------------------------
-def _csv_de_teste() -> str:
-    """
-    Monta um CSV fictício com os casos-limite que importam para o tratamento.
-
-    Cobre: nome com acento e preposição, duplicata por (e-mail, palestra),
-    linha sem e-mail, respostas de presença "Sim"/"NÃO"/"s"/"True"/"1",
-    coluna totalmente vazia e BOM UTF-8 no início do arquivo.
-
-    Returns:
-        str: Conteúdo CSV com BOM.
-    """
-    conteudo = io.StringIO()
-    conteudo.write(
-        "\ufeff"
-        "Nome completo;E-mail;Palestra;Você assistiu a palestra completa?;Observações\n"
-        "JOÃO DA SILVA;Joao.Silva@Email.COM;Palestra A;Sim;\n"
-        "maria de souza;Maria@Email.com;Palestra A;s;chegou 10 min atrasado, saiu antes\n"
-        "ANA;   ;Palestra A;Sim;\n"
-        "joao da silva;joao.silva@email.com;Palestra A;Sim;\n"
-        "PEDRO DOS SANTOS;pedro@email.com;Palestra B;NÃO;\n"
-        "célia de almeida;celia@email.com;Palestra B;True;\n"
-        "  José  da  Costa  ;JOSE@EMAIL.COM;Palestra B;1;\n"
-        "jean-pierre d'avilá;jean@email.com;Palestra B;Sim;\n"
-    )
-    return conteudo.getvalue()
-
-def _csv_de_teste_sem_colunas() -> str:
-    """
-    CSV fictício no formato das exportações reais do Google Forms.
-
-    Cada exportação é de UMA palestra só, e a lista de presença é do evento
-    inteiro: por isso não há coluna de palestra nem de presença. O e-mail vem
-    como "Contato de e-mail (Obrigatório)", que só casa com a candidata "e-mail"
-    por substring — é o caso que exercita o fallback de `localizar_coluna`.
-
-    Returns:
-        str: Conteúdo CSV com BOM.
-    """
-    conteudo = io.StringIO()
-    conteudo.write(
-        "\ufeff"
-        "Carimbo de data/hora,Nome Completo do Participante,Contato de e-mail (Obrigatório)\n"
-        "12/08/2026 19:00:00,ALICE DA SILVA,alice@email.com\n"
-        "12/08/2026 19:05:00,beto Costa,Beto@Email.COM\n"
-        "12/08/2026 19:10:00,joão de souza,joao@email.com\n"
-    )
-    return conteudo.getvalue()
-
-
-def _main_de_teste() -> None:
-    """Executa o fluxo completo (carregar -> tratar -> validar) em memória."""
-    # Evita acentos quebrados no console do Windows, que costuma usar cp1252.
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-
-    caminho = Path(__file__).resolve().parent.parent / "saida" / "_teste.csv"
-    caminho.parent.mkdir(parents=True, exist_ok=True)
-    caminho.write_bytes(_csv_de_teste().encode("utf-8"))
-
-    try:
-        bruto = carregar_csv(caminho)
-        print("=" * 70)
-        print(f"1) carregar_csv  -> encoding={bruto.attrs.get('encoding')}  shape={bruto.shape}")
-        print(f"   colunas brutas: {list(bruto.columns)}")
-
-        tratado = tratar_dados(bruto)
-        print("-" * 70)
-        print(f"2) tratar_dados  -> shape={tratado.shape}")
-        print(f"   colunas após tratamento: {list(tratado.columns)}")
-
-        coluna_nome = localizar_coluna(tratado, COLUNAS_NOME_CANDIDATAS)
-        coluna_email = localizar_coluna(tratado, COLUNAS_EMAIL_CANDIDATAS)
-        coluna_palestra = localizar_coluna(tratado, COLUNAS_PALESTRA_CANDIDATAS)
-        print(f"   nome={coluna_nome!r}  email={coluna_email!r}  palestra={coluna_palestra!r}")
-
-        presentes, estatisticas = validar_participantes(tratado, apenas_completos=True)
-        print("-" * 70)
-        print(f"3) validar_participantes (apenas_completos=True) -> shape={presentes.shape}")
-        print(f"   estatísticas: {estatisticas}")
-
-        todos, _ = validar_participantes(tratado, apenas_completos=False)
-        print(f"   todos os inscritos: shape={todos.shape}")
-
-        print("-" * 70)
-        print(f"4) palestras: {listar_palestras(tratado)}")
-        print("   resumo por palestra:")
-        print(resumo_por_palestra(tratado).to_string(index=False))
-
-        print("-" * 70)
-        print("5) três primeiras linhas:")
-        print(presentes.head(3).to_string(index=False))
-
-        print("-" * 70)
-        print("6) dataclass Participante:")
-        for _, linha in presentes.head(3).iterrows():
-            print(f"   - {Participante.from_row(linha)}")
-
-        print("=" * 70)
-        _testar_planilha_de_palestra_unica()
-        print("=" * 70)
-    finally:
-        caminho.unlink(missing_ok=True)
-
-
-def _testar_planilha_de_palestra_unica() -> None:
-    """
-    Confere o caminho de uma planilha sem coluna de palestra e sem presença.
-
-    É o formato real de uma exportação do Google Forms: uma palestra só, e a
-    lista de presença é do evento inteiro (portanto não vem junto). O e-mail
-    aparece como "Contato de e-mail (Obrigatório)", que só é encontrado pelo
-    fallback por substring de `localizar_coluna`.
-
-    O que precisa valer ao final:
-        - carregar_csv -> tratar_dados -> validar_participantes não levanta erro;
-        - o e-mail foi localizado pelo rótulo longo, e normalizado;
-        - todos os participantes são tratados como presentes;
-        - a coluna interna "_palestra" vale "__UNICA__" em todas as linhas;
-        - listar_palestras devolve ["__UNICA__"] e o resumo sai em uma linha.
-
-    Raises:
-        AssertionError: Se qualquer uma dessas condições não for satisfeita.
-    """
-    caminho = Path(__file__).resolve().parent.parent / "saida" / "_teste_sem_colunas.csv"
-    caminho.parent.mkdir(parents=True, exist_ok=True)
-    caminho.write_bytes(_csv_de_teste_sem_colunas().encode("utf-8"))
-
-    try:
-        bruto = carregar_csv(caminho)
-        tratado = tratar_dados(bruto)
-        presentes, estatisticas = validar_participantes(tratado, apenas_completos=True)
-    finally:
-        caminho.unlink(missing_ok=True)
-
-    print(f"   bruto={bruto.shape}  tratado={tratado.shape}  presentes={presentes.shape}")
-    print(f"   colunas: {list(tratado.columns)}")
-
-    # O e-mail só casa por substring, e a coluna precisa ser a do formulário.
-    coluna_email = localizar_coluna(tratado, COLUNAS_EMAIL_CANDIDATAS)
-    assert coluna_email == "Contato de e-mail (Obrigatório)", coluna_email
-    assert tratado[coluna_email].str.fullmatch(r"[^@\s]+@[^@\s]+").all()
-
-    # Sem coluna de palestra: a interna existe e vale "__UNICA__" em toda linha.
-    assert COLUNA_PALESTRA_UNICA in tratado.columns, list(tratado.columns)
-    assert set(tratado[COLUNA_PALESTRA_UNICA]) == {PALESTRA_UNICA}, tratado[
-        COLUNA_PALESTRA_UNICA
-    ].tolist()
-
-    # Sem coluna de presença: ninguém é descartado.
-    assert _localizar_presenca(tratado) is None
-    assert len(presentes) == len(tratado) == 3
-    assert estatisticas == {"inscritos": 3, "presentes": 3, "taxa_presenca": 100.0}, (
-        estatisticas
-    )
-
-    # A GUI reconhece o marcador e esconde o seletor de palestra.
-    assert listar_palestras(tratado) == [PALESTRA_UNICA], listar_palestras(tratado)
-
-    resumo = resumo_por_palestra(tratado)
-    assert len(resumo) == 1, resumo
-    assert resumo.loc[0, "palestra"] == PALESTRA_UNICA, resumo
-    assert resumo.loc[0, "presentes"] == resumo.loc[0, "inscritos"] == 3, resumo
-
-    print(f"   estatísticas: {estatisticas}")
-    print(f"   {COLUNA_PALESTRA_UNICA} = {PALESTRA_UNICA!r} em todas as linhas")
-    print(f"   palestras: {listar_palestras(tratado)}")
-    print("   resumo por palestra:")
-    print(resumo.to_string(index=False))
-    print("   OK: planilha sem coluna de palestra e sem presença tratada.")
-
-
-if __name__ == "__main__":
-    _main_de_teste()

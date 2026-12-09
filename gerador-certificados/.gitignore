@@ -1,0 +1,38 @@
+# Saída e dados locais de execução (podem conter dados de participantes)
+saida/*
+!saida/.gitkeep
+config_evento.json
+recentes.json
+send_log*.csv
+lista_envio.csv
+templates_backup_migrado/
+
+# Credenciais do Google (nunca versionar)
+token.json
+token*.json
+credentials*.json
+
+# Backups e arquivos temporários
+*.bak
+*.json.bak*
+_tmp_*
+
+# Build
+build/
+dist/
+*.spec
+!GeradorCertificados.spec
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Assets gerados
+assets/icone.ico
+
+# Sistema
+.DS_Store
+Thumbs.db
