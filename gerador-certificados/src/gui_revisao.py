@@ -151,6 +151,7 @@ class JanelaRevisao(tk.Toplevel):
         self._foto: Any = None
         self._fila: queue.Queue[tuple[Any, ...]] = queue.Queue()
         self._geracao_exemplo = 0
+        self._exemplo_em_andamento = False
 
         self._var_padronizar = tk.BooleanVar(value=padronizar)
         self._var_exemplo = tk.StringVar(value="Gerando o exemplo...")
@@ -313,19 +314,28 @@ class JanelaRevisao(tk.Toplevel):
         ttk.Label(quadro, text="E-mail:").grid(row=2, column=0, sticky="w")
         ttk.Entry(quadro, textvariable=var_email, width=48).grid(row=2, column=1, sticky="ew", pady=2)
 
+        def fechar(_evento: Any = None) -> None:
+            # O grab volta para a revisão: sem isso, a janela principal
+            # ficaria clicável (e "Gerar" abriria uma segunda revisão).
+            janela.grab_release()
+            janela.destroy()
+            if self.winfo_exists():
+                self.grab_set()
+
         def salvar(_evento: Any = None) -> None:
             revisao.editar(linha, nome=var_nome.get(), email=var_email.get())
             revisao.recalcular(self._linhas)
-            janela.destroy()
+            fechar()
             self._preencher_tabela()
             self._atualizar_exemplo()
 
         botoes = ttk.Frame(quadro)
         botoes.grid(row=3, column=0, columnspan=2, sticky="e", pady=(10, 0))
-        ttk.Button(botoes, text="Cancelar", command=janela.destroy).pack(side="right")
+        ttk.Button(botoes, text="Cancelar", command=fechar).pack(side="right")
         ttk.Button(botoes, text="Salvar", command=salvar).pack(side="right", padx=(0, 6))
+        janela.protocol("WM_DELETE_WINDOW", fechar)
         janela.bind("<Return>", salvar)
-        janela.bind("<Escape>", lambda _e: janela.destroy())
+        janela.bind("<Escape>", fechar)
         entrada_nome.focus_set()
         janela.grab_set()
 
@@ -338,14 +348,31 @@ class JanelaRevisao(tk.Toplevel):
     # Exemplo renderizado
     # ------------------------------------------------------------------
     def _atualizar_exemplo(self) -> None:
+        """
+        Pede um exemplo novo com a lista atual.
+
+        Um exemplo por vez: o PyMuPDF não pode ser usado por duas threads ao
+        mesmo tempo, e cada clique em incluir/excluir pede um exemplo novo.
+        Se já há um em andamento, este só marca que, ao terminar, é preciso
+        gerar de novo (com a lista de então). Assim também existe um único
+        laço de leitura da fila, que para quando o último exemplo chega.
+        """
         incluidas = [linha for linha in self._linhas if linha.incluir] or self._linhas
         if not incluidas:
             self._var_exemplo.set("Nenhum participante para mostrar.")
             return
+        self._geracao_exemplo += 1
+        if self._exemplo_em_andamento:
+            self._var_exemplo.set("Atualizando o exemplo...")
+            return
+        self._iniciar_exemplo()
+
+    def _iniciar_exemplo(self) -> None:
+        incluidas = [linha for linha in self._linhas if linha.incluir] or self._linhas
         exemplo = max(incluidas, key=lambda linha: len(linha.nome_final))
         participante = exemplo.para_participante()
-        self._geracao_exemplo += 1
         geracao = self._geracao_exemplo
+        self._exemplo_em_andamento = True
         self._var_exemplo.set(f"Gerando o exemplo com “{participante.nome}”...")
 
         def trabalho() -> None:
@@ -361,15 +388,20 @@ class JanelaRevisao(tk.Toplevel):
         self.after(_INTERVALO_FILA, self._ler_fila)
 
     def _ler_fila(self) -> None:
-        if not self.winfo_exists():
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
             return
         try:
             tipo, geracao, carga, nome = self._fila.get_nowait()
         except queue.Empty:
             self.after(_INTERVALO_FILA, self._ler_fila)
             return
+        self._exemplo_em_andamento = False
         if geracao != self._geracao_exemplo:
-            self.after(_INTERVALO_FILA, self._ler_fila)
+            # A lista mudou enquanto este exemplo era gerado.
+            self._iniciar_exemplo()
             return
         if tipo == "erro":
             self._foto = None

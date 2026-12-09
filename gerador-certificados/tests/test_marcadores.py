@@ -277,6 +277,38 @@ class TestNomeLongo(unittest.TestCase):
         self.assertIn(NOME_LONGO, _texto(self._gerar(NOME_LONGO, 0.4)))
 
 
+class TestLinhaVizinha(unittest.TestCase):
+    """A redação do marcador não pode apagar uma linha fixa colada a ele."""
+
+    def test_linha_fixa_colada_ao_nome_continua(self) -> None:
+        pdf = armazenamento.obter_pasta_modelos() / "_linha_vizinha.pdf"
+        doc = pymupdf.open()
+        pg = doc.new_page(width=842, height=595)
+        pg.insert_text((80, 200), "[Nome do Participante]", fontname="helv", fontsize=18)
+        # Outro corpo (outro parágrafo), com a caixa invadindo a do nome.
+        pg.insert_text((80, 216), "Texto fixo vizinho", fontname="helv", fontsize=12)
+        pg.insert_text((80, 180), "Linha fixa de cima", fontname="helv", fontsize=12)
+        doc.save(str(pdf))
+        doc.close()
+
+        analise = marcadores.analisar_pdf(pdf)
+        self.assertEqual(len(analise.paragrafos), 3)
+        templates.salvar_config_por_marcadores(pdf, analise=analise)
+        modelo = templates.carregar_modelo(pdf)
+        config = gerador.ConfiguracaoGeracao()
+        config.pasta_saida = str(_ambiente.PASTA_DADOS / "saida" / "linha_vizinha")
+        caminho = gerador.gerar_certificado(Participante(NOME_CURTO, "a@exemplo.com"), modelo, config)
+        texto = _texto(caminho)
+        self.assertNotIn("[", texto)
+        self.assertIn(NOME_CURTO, texto)
+        self.assertIn("Texto fixo vizinho", texto)
+        self.assertIn("Linha fixa de cima", texto)
+
+    def test_miolo_da_linha(self) -> None:
+        self.assertEqual(marcadores.miolo_da_linha([0, 10, 50, 20]), [0.0, 13.0, 50.0, 17.0])
+        self.assertIsNone(marcadores.miolo_da_linha([1, 2]))
+
+
 class TestFontes(unittest.TestCase):
     def test_fonte_ausente_gera_aviso_e_substituta(self) -> None:
         resolvidas = marcadores.resolver_fontes("ABCDEF+FonteInexistente-Regular", "FonteInexistente-Bold")

@@ -1013,6 +1013,34 @@ def _formatar_html(texto: str, contexto: dict[str, str]) -> str:
         return texto
 
 
+# Fração central (em altura) da caixa de uma linha usada na redação.
+FRACAO_MIOLO_LINHA = 0.4
+
+
+def miolo_da_linha(area: Any) -> list[float] | None:
+    """
+    Faixa central, em altura, da caixa de uma linha de texto (para a redação).
+
+    A caixa de uma linha vai do ascendente ao descendente da fonte (~1,35x o
+    tamanho). Com a entrelinha comum (~1,2x), ela invade a linha vizinha, e
+    o MuPDF remove também os caracteres da vizinha que a caixa cobre em
+    parte: uma linha fixa colada ao nome sumiria do certificado. A faixa
+    central só alcança os caracteres da própria linha, e basta para
+    removê-los inteiros (a redação tira o caractere, não pixels).
+
+    Args:
+        area: Caixa `[x0, y0, x1, y1]` da linha, em pontos.
+
+    Returns:
+        list[float] | None: A faixa central, ou None se `area` for inválida.
+    """
+    if not isinstance(area, (list, tuple)) or len(area) < 4:
+        return None
+    x0, y0, x1, y1 = (float(v) for v in area[:4])
+    corte = max(0.0, y1 - y0) * (1.0 - FRACAO_MIOLO_LINHA) / 2.0
+    return [x0, y0 + corte, x1, y1 - corte]
+
+
 def remover_texto(pagina: pymupdf.Page, areas: list[Any]) -> None:
     """
     Remove o TEXTO do template nas áreas dadas, sem cobrir nada.

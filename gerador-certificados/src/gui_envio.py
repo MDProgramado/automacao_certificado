@@ -58,6 +58,10 @@ class AbaEnvio(ttk.Frame):
         self._fila: queue.Queue[tuple[Any, ...]] = queue.Queue()
         self._cancelar = threading.Event()
         self._ocupada = False
+        # Nome da tarefa em andamento ("autorizar-gmail", "teste-gmail", ...).
+        self._tarefa = ""
+        # Chamado no fim da tarefa quando a janela pediu para fechar.
+        self._ao_terminar: Callable[[], None] | None = None
         self._pasta: Path | None = None
         self._itens: list[ItemEnvio] = []
 
@@ -85,6 +89,26 @@ class AbaEnvio(ttk.Frame):
         """Pede para parar depois do e-mail em andamento."""
         self._cancelar.set()
         self._var_status.set("Cancelando depois do e-mail em andamento...")
+
+    def encerrar(self, ao_terminar: Callable[[], None]) -> bool:
+        """
+        Prepara o fechamento da janela com uma tarefa em andamento.
+
+        O lote e o teste param depois do e-mail em andamento, e `ao_terminar`
+        só é chamado quando a thread já anotou o último resultado no
+        send_log.csv. Fechar antes mataria a thread no meio: um e-mail
+        enviado e não anotado sairia DE NOVO na retomada. A autorização (que
+        espera o navegador por até 5 minutos) não segura o fechamento.
+
+        Returns:
+            bool: True se é preciso esperar (`ao_terminar` será chamado);
+            False se a janela já pode fechar.
+        """
+        if not self._ocupada or self._tarefa == "autorizar-gmail":
+            return False
+        self._ao_terminar = ao_terminar
+        self.cancelar()
+        return True
 
     def definir_execucao(self, pasta: Path, itens: list[ItemEnvio]) -> None:
         """Usa a execução recém-gerada como lote de envio."""
@@ -342,7 +366,7 @@ class AbaEnvio(ttk.Frame):
         def trabalho() -> None:
             try:
                 servico = envio.construir_servico(envio.obter_credenciais(autorizar=True))
-                envio.enviar_teste(servico, exemplo, remetente, assunto, corpo)
+                envio.enviar_teste(servico, exemplo, remetente, assunto, corpo, cancelar=self._cancelar)
             except Exception as erro:  # noqa: BLE001
                 self._fila.put(("erro", "Teste", envio.descrever_erro(erro)))
                 return
@@ -414,6 +438,7 @@ class AbaEnvio(ttk.Frame):
     # ------------------------------------------------------------------
     def _rodar(self, alvo: Callable[[], None], nome: str) -> None:
         self._cancelar.clear()
+        self._tarefa = nome
         self._travar(True)
         threading.Thread(target=alvo, name=nome, daemon=True).start()
         self.after(_INTERVALO_FILA, self._ler_fila)
@@ -441,7 +466,13 @@ class AbaEnvio(ttk.Frame):
                 self._registrar(f"Falha ao enviar para {email} (detalhe no send_log.csv).", "aviso")
             return False
 
+        self._tarefa = ""
         self._travar(False)
+        if self._ao_terminar is not None:
+            # A janela pediu para fechar: sem caixas de diálogo, só fecha.
+            ao_terminar, self._ao_terminar = self._ao_terminar, None
+            ao_terminar()
+            return True
         self._atualizar_conta()
         if tipo == "autorizado":
             self._var_status.set("Conta autorizada.")

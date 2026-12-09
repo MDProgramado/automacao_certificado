@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import io
 import json
 import os
 import random
@@ -69,6 +70,9 @@ LIMITE_GMAIL_DIA = 500
 LIMITE_SEGURO_DIA = 400
 PAUSA_PADRAO = 1.0
 TENTATIVAS = 5
+# send_log.csv preso (aberto no Excel): tentativas e espera entre elas (s).
+TENTATIVAS_LOG = 10
+ESPERA_LOG = 3.0
 
 STATUS_ENVIADO = "enviado"
 STATUS_ERRO = "erro"
@@ -165,7 +169,15 @@ def carregar_preferencias() -> dict[str, Any]:
     padrao = {"remetente": "", "assunto": ASSUNTO_PADRAO, "corpo": CORPO_PADRAO, "pausa": PAUSA_PADRAO}
     salvo = _ler_json(pasta_envio() / ARQUIVO_PREFERENCIAS, {})
     if isinstance(salvo, dict):
-        padrao.update({chave: valor for chave, valor in salvo.items() if chave in padrao})
+        # Só valores do tipo certo: um arquivo editado à mão não pode impedir
+        # a janela de abrir (a aba de envio lê isto ao ser criada).
+        for chave in ("remetente", "assunto", "corpo"):
+            if isinstance(salvo.get(chave), str):
+                padrao[chave] = salvo[chave]
+        try:
+            padrao["pausa"] = min(30.0, max(0.0, float(salvo.get("pausa", PAUSA_PADRAO))))
+        except (TypeError, ValueError):
+            pass
     return padrao
 
 
@@ -227,7 +239,12 @@ class CofreToken:
                 self.arquivo.unlink(missing_ok=True)
                 return "keyring"
             except Exception:  # noqa: BLE001 - cai para o arquivo
-                pass
+                # `carregar` lê o keyring primeiro: um token antigo que
+                # ficasse lá esconderia o novo, gravado no arquivo.
+                try:
+                    modulo.delete_password(SERVICO_KEYRING, USUARIO_KEYRING)
+                except Exception:  # noqa: BLE001 - pode não existir
+                    pass
         self.arquivo.write_text(token_json, encoding="utf-8")
         _restringir_permissoes(self.arquivo)
         return str(self.arquivo)
@@ -336,6 +353,9 @@ class ItemEnvio:
     def __post_init__(self) -> None:
         self.arquivo = Path(self.arquivo)
         self.email = (self.email or "").strip().lower()
+        # Uma célula vazia no lista_envio.csv chega como None.
+        self.nome = self.nome or ""
+        self.palestra = self.palestra or ""
 
 
 def preencher(texto: str, item: ItemEnvio) -> str:
@@ -360,7 +380,9 @@ def montar_mensagem(
     """
     mensagem = EmailMessage()
     mensagem["To"] = destinatario or item.email
-    mensagem["Subject"] = preencher(assunto, item)
+    # Assunto numa linha só: uma palestra com quebra de linha (célula do
+    # Excel com Alt+Enter) faria o cabeçalho ser recusado em TODOS os e-mails.
+    mensagem["Subject"] = " ".join(preencher(assunto, item).split())
     mensagem.set_content(preencher(corpo, item), charset="utf-8")
     mensagem.add_attachment(
         item.arquivo.read_bytes(),
@@ -420,19 +442,40 @@ def carregar_lista(pasta: str | Path) -> list[ItemEnvio]:
             f"'{pasta.name}' não tem {ARQUIVO_LISTA}: escolha uma pasta de execução "
             "gerada por esta versão do programa."
         )
-    with caminho.open(encoding="utf-8-sig", newline="") as arquivo:
-        return [
-            ItemEnvio(linha["nome"], linha["email"], linha["palestra"], pasta / linha["arquivo"])
-            for linha in csv.DictReader(arquivo)
-        ]
+    return [
+        ItemEnvio(linha["nome"], linha["email"], linha["palestra"], pasta / linha["arquivo"])
+        for linha in _ler_csv(caminho)
+        if linha.get("arquivo")
+    ]
+
+
+def _delimitador(cabecalho: str) -> str:
+    """"," (como o programa grava) ou ";" (como o Excel em português salva)."""
+    return ";" if cabecalho.count(";") > cabecalho.count(",") else ","
+
+
+def _ler_csv(caminho: Path) -> list[dict[str, str]]:
+    """
+    Lê um CSV gravado pelo programa, aceitando também o mesmo arquivo depois
+    de aberto e salvo no Excel (separador ";" e codificação ANSI).
+
+    Sem isso, um send_log.csv salvo pelo Excel seria lido sem a coluna
+    "status": ninguém constaria como enviado e todos receberiam de novo.
+    """
+    bruto = caminho.read_bytes()
+    try:
+        texto = bruto.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        texto = bruto.decode("cp1252", errors="replace")
+    delimitador = _delimitador(texto.split("\n", 1)[0])
+    return list(csv.DictReader(io.StringIO(texto, newline=""), delimiter=delimitador))
 
 
 def ler_log(pasta: str | Path) -> list[dict[str, str]]:
     caminho = Path(pasta) / ARQUIVO_LOG
     if not caminho.exists():
         return []
-    with caminho.open(encoding="utf-8-sig", newline="") as arquivo:
-        return list(csv.DictReader(arquivo))
+    return _ler_csv(caminho)
 
 
 def ja_enviados(pasta: str | Path) -> set[tuple[str, str]]:
@@ -446,13 +489,59 @@ def ja_enviados(pasta: str | Path) -> set[tuple[str, str]]:
 
 def _anotar_log(pasta: Path, item: ItemEnvio, status: str, id_mensagem: str, agora: datetime) -> None:
     caminho = pasta / ARQUIVO_LOG
-    novo = not caminho.exists()
+    # Arquivo vazio (o programa caiu logo depois de criá-lo) conta como novo:
+    # sem o cabeçalho, a primeira linha viraria cabeçalho na leitura e
+    # ninguém mais constaria como enviado — todos receberiam de novo.
+    try:
+        tamanho = caminho.stat().st_size
+    except FileNotFoundError:
+        tamanho = 0
+    novo = tamanho == 0
+    sem_quebra_final = False
+    delimitador = ","
+    if not novo:
+        with caminho.open("rb") as existente:
+            # O separador segue o do cabeçalho (";" se o Excel salvou o arquivo).
+            delimitador = _delimitador(existente.readline().decode("utf-8", errors="replace"))
+            # Uma linha cortada no meio (queda durante a gravação) não pode
+            # grudar na próxima.
+            existente.seek(-1, os.SEEK_END)
+            sem_quebra_final = existente.read(1) not in (b"\n", b"\r")
     with caminho.open("a", encoding="utf-8-sig" if novo else "utf-8", newline="") as arquivo:
-        escritor = csv.writer(arquivo)
+        escritor = csv.writer(arquivo, delimiter=delimitador)
         if novo:
             escritor.writerow(COLUNAS_LOG)
+        elif sem_quebra_final:
+            arquivo.write("\r\n")
         escritor.writerow([item.email, item.arquivo.name, status, id_mensagem, agora.isoformat(timespec="seconds")])
         arquivo.flush()
+
+
+def _anotar_log_insistindo(pasta: Path, item: ItemEnvio, status: str, id_mensagem: str, agora: datetime) -> None:
+    """
+    `_anotar_log`, tentando de novo por um tempo se o arquivo estiver preso.
+
+    O caso comum é o send_log.csv aberto no Excel, que trava o arquivo para
+    escrita. O e-mail já saiu: desistir de anotar faria a pessoa receber de
+    novo na retomada. Por isso espera (o operador fecha o Excel) e, só se
+    não der, para o lote dizendo quem ficou sem registro.
+
+    Raises:
+        ErroEnvio: Se o log continuar inacessível.
+    """
+    for tentativa in range(1, TENTATIVAS_LOG + 1):
+        try:
+            _anotar_log(pasta, item, status, id_mensagem, agora)
+            return
+        except OSError as erro:
+            if tentativa == TENTATIVAS_LOG:
+                raise ErroEnvio(
+                    f"Não foi possível gravar o {ARQUIVO_LOG} ({erro}). O e-mail para "
+                    f"{item.email} ficou como '{status}' mas SEM registro: confira antes de "
+                    "enviar de novo. Se o arquivo estiver aberto no Excel, feche-o."
+                ) from erro
+            # Espera simples (sem cancelamento): o registro vem antes de parar.
+            time.sleep(ESPERA_LOG)
 
 
 def pendentes(itens: list[ItemEnvio], pasta: str | Path) -> list[ItemEnvio]:
@@ -464,20 +553,30 @@ def pendentes(itens: list[ItemEnvio], pasta: str | Path) -> list[ItemEnvio]:
 # ---------------------------------------------------------------------------
 # Contagem diária (todas as execuções)
 # ---------------------------------------------------------------------------
-def envios_hoje(hoje: date | None = None) -> int:
+def _ler_contagem() -> dict[str, int]:
+    """`{"AAAA-MM-DD": envios}`, ignorando entradas que não são números."""
     contagem = _ler_json(pasta_envio() / ARQUIVO_CONTAGEM, {})
-    return int(contagem.get((hoje or date.today()).isoformat(), 0)) if isinstance(contagem, dict) else 0
+    if not isinstance(contagem, dict):
+        return {}
+    limpa: dict[str, int] = {}
+    for chave, valor in contagem.items():
+        try:
+            limpa[str(chave)] = int(valor)
+        except (TypeError, ValueError):
+            continue
+    return limpa
+
+
+def envios_hoje(hoje: date | None = None) -> int:
+    return _ler_contagem().get((hoje or date.today()).isoformat(), 0)
 
 
 def _somar_envio(hoje: date) -> int:
     caminho = pasta_envio() / ARQUIVO_CONTAGEM
-    contagem = _ler_json(caminho, {})
-    if not isinstance(contagem, dict):
-        contagem = {}
     chave = hoje.isoformat()
     # Guarda só os últimos dias: o arquivo não cresce para sempre.
-    contagem = {k: v for k, v in contagem.items() if k >= (hoje.replace(day=1).isoformat())}
-    contagem[chave] = int(contagem.get(chave, 0)) + 1
+    contagem = {k: v for k, v in _ler_contagem().items() if k >= (hoje.replace(day=1).isoformat())}
+    contagem[chave] = contagem.get(chave, 0) + 1
     _gravar_json(caminho, contagem)
     return contagem[chave]
 
@@ -540,6 +639,8 @@ def enviar_mensagem(
 
 def descrever_erro(erro: BaseException) -> str:
     """Mensagem curta para o log e para o send_log.csv."""
+    if isinstance(erro, ErroEnvio):
+        return str(erro)  # já escrita para o operador
     status = _status_http(erro)
     detalhe = getattr(erro, "reason", None) or str(erro) or type(erro).__name__
     texto = f"HTTP {status}: {detalhe}" if status else f"{type(erro).__name__}: {detalhe}"
@@ -589,6 +690,18 @@ def enviar_lote(
         def esperar(segundos: float) -> bool:
             return cancelar.wait(segundos)
 
+    caminho_log = pasta / ARQUIVO_LOG
+    if caminho_log.exists():
+        # Antes do primeiro e-mail: com o log preso (aberto no Excel), nada sai.
+        try:
+            with caminho_log.open("a", encoding="utf-8"):
+                pass
+        except OSError as erro:
+            raise ErroEnvio(
+                f"Não foi possível gravar o {ARQUIVO_LOG} ({erro}). Se ele estiver aberto "
+                "no Excel, feche-o e tente de novo."
+            ) from erro
+
     resumo = ResumoEnvio()
     resumo.sem_email = sum(1 for item in itens if not item.email)
     fila = pendentes(itens, pasta)
@@ -617,14 +730,17 @@ def enviar_lote(
             break
         except Exception as erro:  # noqa: BLE001 - anota e segue para o próximo
             descricao = descrever_erro(erro)
-            _anotar_log(pasta, item, f"{STATUS_ERRO}: {descricao}", "", agora())
+            _anotar_log_insistindo(pasta, item, f"{STATUS_ERRO}: {descricao}", "", agora())
             resumo.erros.append((item, descricao))
             if progresso:
                 progresso(indice + 1, len(fila), item, STATUS_ERRO)
             continue
 
-        _anotar_log(pasta, item, STATUS_ENVIADO, id_mensagem, agora())
-        _somar_envio(agora().date())
+        _anotar_log_insistindo(pasta, item, STATUS_ENVIADO, id_mensagem, agora())
+        try:
+            _somar_envio(agora().date())
+        except OSError:
+            pass  # a contagem do dia fica uma abaixo; o log, que evita repetir, está certo
         resumo.enviados += 1
         if progresso:
             progresso(indice + 1, len(fila), item, STATUS_ENVIADO)
@@ -638,15 +754,24 @@ def enviar_teste(
     meu_email: str,
     assunto: str,
     corpo: str,
+    cancelar: threading.Event | None = None,
 ) -> str:
     """
     Envia o certificado de `item` para o PRÓPRIO operador, marcado [TESTE].
 
     Não entra no send_log.csv nem conta para o lote (conta no limite diário).
+
+    Args:
+        cancelar: Interrompe as esperas entre novas tentativas
+            (`InterruptedError`), como no lote.
     """
     if not meu_email or "@" not in meu_email:
         raise ErroEnvio("Informe o seu e-mail para receber o teste.")
     mensagem = montar_mensagem(item, f"[TESTE] {assunto}", corpo, destinatario=meu_email.strip())
-    id_mensagem = enviar_mensagem(servico, mensagem, esperar=lambda s: (time.sleep(s), False)[1])
-    _somar_envio(date.today())
+    cancelar = cancelar or threading.Event()
+    id_mensagem = enviar_mensagem(servico, mensagem, esperar=cancelar.wait)
+    try:
+        _somar_envio(date.today())
+    except OSError:
+        pass  # o teste saiu; só a contagem do dia fica uma abaixo
     return id_mensagem

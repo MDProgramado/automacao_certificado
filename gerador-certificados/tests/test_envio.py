@@ -211,6 +211,140 @@ class TestLote(Base):
         self.assertFalse(resumo.limite_atingido)
 
 
+class TestRobustez(Base):
+    def test_log_vazio_ganha_cabecalho(self) -> None:
+        # O programa caiu logo depois de criar o arquivo: sem cabeçalho, a
+        # primeira linha viraria cabeçalho e todos receberiam de novo.
+        (self.pasta / envio.ARQUIVO_LOG).write_bytes(b"")
+        self.lote(ServicoFalso())
+        self.assertEqual(len(envio.ja_enviados(self.pasta)), 3)
+        de_novo = ServicoFalso()
+        self.lote(de_novo)
+        self.assertEqual(de_novo.chamadas, 0)
+
+    def test_linha_cortada_nao_gruda_na_proxima(self) -> None:
+        caminho = self.pasta / envio.ARQUIVO_LOG
+        caminho.write_bytes(
+            "﻿email,arquivo,status,id_mensagem,horario\r\n"
+            "joao@exemplo.com,certificado_joão.pdf,enviado,msg0,2030-01-01T10:00:00\r\n"
+            "ana@exemplo.com,certificado_ana.pdf,envi".encode("utf-8")
+        )
+        servico = ServicoFalso()
+        self.lote(servico)
+        self.assertEqual(servico.destinatarios(), ["ana@exemplo.com", "beto@exemplo.com"])
+        self.assertEqual(
+            envio.ja_enviados(self.pasta),
+            {("joao@exemplo.com", "certificado_joão.pdf"), ("ana@exemplo.com", "certificado_ana.pdf"),
+             ("beto@exemplo.com", "certificado_beto.pdf")},
+        )
+
+    def test_log_salvo_pelo_excel(self) -> None:
+        # Excel em português: separador ";" e codificação ANSI (cp1252).
+        (self.pasta / envio.ARQUIVO_LOG).write_bytes(
+            "email;arquivo;status;id_mensagem;horario\r\n"
+            "joao@exemplo.com;certificado_joão.pdf;enviado;msg0;01/01/2030 10:00\r\n".encode("cp1252")
+        )
+        servico = ServicoFalso()
+        resumo = self.lote(servico)
+        self.assertEqual(servico.destinatarios(), ["ana@exemplo.com", "beto@exemplo.com"])
+        self.assertEqual(resumo.pulados, 1)
+        self.assertEqual(len(envio.ja_enviados(self.pasta)), 3, "as linhas novas seguem o ';'")
+        envio.salvar_lista(self.pasta, self.itens)
+        lista = self.pasta / envio.ARQUIVO_LISTA
+        lista.write_bytes(lista.read_text(encoding="utf-8-sig").replace(",", ";").encode("cp1252"))
+        self.assertEqual([i.nome for i in envio.carregar_lista(self.pasta)], [i.nome for i in self.itens])
+
+    def test_log_preso_no_excel(self) -> None:
+        original, espera = envio._anotar_log, envio.ESPERA_LOG
+        falhas = {"restantes": 2}
+
+        def preso(*args, **kwargs):
+            if falhas["restantes"] > 0:
+                falhas["restantes"] -= 1
+                raise PermissionError(13, "arquivo em uso")
+            return original(*args, **kwargs)
+
+        envio._anotar_log, envio.ESPERA_LOG = preso, 0.0
+        try:
+            # Preso por pouco tempo: espera e anota (ninguém fica sem registro).
+            servico = ServicoFalso()
+            self.lote(servico)
+            self.assertEqual(len(servico.enviadas), 3)
+            self.assertEqual(len(envio.ja_enviados(self.pasta)), 3)
+
+            # Preso de vez: para no primeiro e-mail e diz quem ficou sem registro.
+            (self.pasta / envio.ARQUIVO_LOG).unlink()
+            falhas["restantes"] = 10**6
+            servico = ServicoFalso()
+            with self.assertRaises(envio.ErroEnvio) as contexto:
+                self.lote(servico)
+            self.assertEqual(len(servico.enviadas), 1)
+            self.assertIn("joao@exemplo.com", str(contexto.exception))
+            self.assertIn("joao@exemplo.com", envio.descrever_erro(contexto.exception))
+        finally:
+            envio._anotar_log, envio.ESPERA_LOG = original, espera
+
+    def test_palestra_com_quebra_de_linha_no_assunto(self) -> None:
+        item = ItemEnvio("Ana", "ana@exemplo.com", "Química\nArte", self.itens[1].arquivo)
+        lido = _decodificar(envio.corpo_da_api(envio.montar_mensagem(item, "Certificado — {palestra}", "x")))
+        self.assertEqual(lido["Subject"], "Certificado — Química Arte")
+
+    def test_arquivos_locais_corrompidos_nao_quebram(self) -> None:
+        (envio.pasta_envio() / envio.ARQUIVO_PREFERENCIAS).write_text(
+            json.dumps({"pausa": "abc", "assunto": 3, "corpo": "Oi {nome}"}), encoding="utf-8"
+        )
+        preferencias = envio.carregar_preferencias()
+        self.assertEqual(preferencias["pausa"], envio.PAUSA_PADRAO)
+        self.assertEqual(preferencias["assunto"], envio.ASSUNTO_PADRAO)
+        self.assertEqual(preferencias["corpo"], "Oi {nome}")
+        (envio.pasta_envio() / envio.ARQUIVO_PREFERENCIAS).unlink()
+
+        caminho = envio.pasta_envio() / envio.ARQUIVO_CONTAGEM
+        anterior = caminho.read_bytes() if caminho.exists() else None
+        try:
+            caminho.write_text(json.dumps({"2031-05-05": "x", "2031-05-06": 7}), encoding="utf-8")
+            self.assertEqual(envio.envios_hoje(datetime(2031, 5, 5).date()), 0)
+            self.assertEqual(envio.envios_hoje(datetime(2031, 5, 6).date()), 7)
+        finally:
+            if anterior is None:
+                caminho.unlink(missing_ok=True)
+            else:
+                caminho.write_bytes(anterior)
+
+    def test_teste_para_mim_cancelavel_na_espera(self) -> None:
+        cancelar = threading.Event()
+        cancelar.set()
+        with self.assertRaises(InterruptedError):
+            envio.enviar_teste(
+                ServicoFalso(falhas={1: 503}), self.itens[0], "eu@exemplo.com", "a", "b", cancelar=cancelar
+            )
+
+
+class TestFechamentoDaJanela(unittest.TestCase):
+    """Sair durante um trabalho: a fila continua sendo lida até o fim dele."""
+
+    def test_fila_continua_com_fechamento_pendente(self) -> None:
+        import queue
+        from types import SimpleNamespace
+
+        from src.gui import Aplicacao
+
+        reagendado: list[bool] = []
+        janela = SimpleNamespace(
+            fila_eventos=queue.Queue(),
+            _destruida=False,
+            _fechar_ao_terminar=True,
+            _tratar_evento=lambda evento: None,
+            _log=lambda *a, **k: None,
+            _iniciar_loop_eventos=lambda: reagendado.append(True),
+        )
+        Aplicacao._processar_eventos(janela)
+        self.assertEqual(reagendado, [True], "o evento que fecha a janela nunca seria lido")
+        janela._destruida = True
+        Aplicacao._processar_eventos(janela)
+        self.assertEqual(reagendado, [True])
+
+
 class TestCredenciais(unittest.TestCase):
     def setUp(self) -> None:
         self.pasta = _ambiente.PASTA_DADOS / "cofre_teste"

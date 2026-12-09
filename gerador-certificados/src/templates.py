@@ -77,6 +77,7 @@ Metadados
 import json
 import os
 import re
+import shutil
 import sys
 import warnings
 from dataclasses import dataclass, field
@@ -980,7 +981,9 @@ def otimizar_modelo(
 
     Segurança:
         - O original vira `_original_<nome>.pdf` na mesma pasta (o "_" o
-          esconde da lista de modelos); nada é apagado.
+          esconde da lista de modelos); se esse nome já existe (outra
+          otimização, de um PDF importado antes com o mesmo nome), vira
+          `_original_<nome>_2.pdf`, e assim por diante. Nada é apagado.
         - Se o arquivo não ficar menor, ou se a diferença visual média em
           `dpi` passar de `limite_diferenca`, o modelo fica como estava.
 
@@ -1011,15 +1014,30 @@ def otimizar_modelo(
         if depois >= antes or diferenca > limite_diferenca:
             return ResultadoOtimizacao(caminho, antes, antes, None, diferenca, 0)
 
-        backup = caminho.with_name(f"_original_{caminho.name}")
-        if not backup.exists():
-            caminho.replace(backup)
-        else:
-            caminho.unlink()
-        temporario.replace(caminho)
+        # O arquivo atual SEMPRE vira backup, com um nome ainda livre: um
+        # `_original_` antigo pode ser de outro PDF (o modelo foi importado
+        # de novo com o mesmo nome), e apagar o atual perderia o original.
+        backup = _caminho_backup(caminho)
+        shutil.copy2(caminho, backup)
+        try:
+            temporario.replace(caminho)
+        except OSError:
+            # Modelo aberto por outro programa: fica como estava.
+            backup.unlink(missing_ok=True)
+            raise
         return ResultadoOtimizacao(caminho, antes, depois, backup, diferenca, reamostradas)
     finally:
         temporario.unlink(missing_ok=True)
+
+
+def _caminho_backup(caminho: Path) -> Path:
+    """`_original_<nome>.pdf`, ou `_original_<nome>_2.pdf`, ... se já existir."""
+    backup = caminho.with_name(f"_original_{caminho.name}")
+    indice = 2
+    while backup.exists():
+        backup = caminho.with_name(f"_original_{caminho.stem}_{indice}{caminho.suffix}")
+        indice += 1
+    return backup
 
 
 def obter_pasta_templates() -> Path:
