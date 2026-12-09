@@ -1,9 +1,85 @@
 # Modelos base do certificado
 
-Os templates são **arquivos PDF**. Coloque-os nesta pasta:
+Os templates são **arquivos PDF**. Os que estão nesta pasta vão embutidos no
+`.exe` e são copiados para a pasta de modelos do usuário na primeira
+execução. Os modelos do dia a dia entram pela interface (aba **Importar
+modelo**), não por aqui.
 
-- `evento_2026.pdf` (A4 paisagem: 842 × 595 pt)
-- `palestra_julho.pdf`
+---
+
+## Convenção de marcadores (jeito recomendado)
+
+Escreva no PDF o texto final, com cada parte variável **entre colchetes**,
+no lugar, fonte, tamanho e cor em que deve sair:
+
+```
+Certificamos que [Nome do Participante] participou da palestra [Palestra],
+realizada em [Data do evento], com carga horária de [Carga horária].
+[Cidade], [Data de emissão]
+[Nome e Cargo do Coordenador]
+```
+
+| Campo (seletor na importação) | Placeholder | Marcadores que o programa já reconhece |
+|---|---|---|
+| nome | `{nome}` | `[Nome]`, `[Nome do Participante]`, `[Nome completo]` |
+| palestra | `{palestra}` | `[Palestra]`, `[Título da Palestra]` |
+| data do evento | `{data_evento}` | `[Data do evento]`, `[Data da palestra]` |
+| carga horária | `{carga_horaria}` | `[Carga horária]` |
+| data de emissão | `{data_emissao}` | `[Data de emissão]` |
+| coordenador | `{coordenador}` | `[Coordenadora]`, `[Nome do coordenador]` |
+| cargo | `{cargo_coordenador}` | `[Cargo]` |
+| coordenador e cargo | `{coordenador_e_cargo}` | `[Nome e Cargo do Coordenador]` (vira "Nome - Cargo") |
+| cidade | `{cidade}` | `[Cidade]` |
+| projeto | `{projeto}` | `[Projeto]`, `[Nome do Projeto]` |
+| ignorar | — | qualquer um: o texto fica como está no PDF |
+
+Regras:
+
+- O texto do marcador é livre; a sugestão é só um ponto de partida e pode
+  ser trocada no seletor. Cada troca é salva na hora no `.json`.
+- Um marcador pode quebrar de linha (`[Nome do` / `Participante]`).
+- Linhas vizinhas com a mesma fonte, tamanho e cor formam um parágrafo, que
+  é reescrito inteiro e reflui com o nome real. Negrito e itálico no meio da
+  frase são preservados.
+- O marcador é removido por **redação** (`PDF_REDACT_IMAGE_NONE`): sai o
+  texto, ficam imagens e desenhos do fundo. Nada de retângulo branco.
+- Nome que não cabe: a fonte do parágrafo diminui até **70%**; abaixo
+  disso o certificado daquela pessoa falha com mensagem clara (o piso fica
+  em `escala_minima` no `.json` do bloco, se precisar mudar).
+- Fontes: o programa procura a fonte do PDF em `fontes/` da pasta de dados
+  (pelo nome do arquivo ou pelo nome interno) e nas fontes do sistema. Sem
+  ela, a tela de importação avisa e usa Helvetica (ou Times, se serifada).
+  Copie os `.ttf`/`.otf` do modelo para `fontes/` para o resultado ficar
+  idêntico.
+- Sem nenhum marcador, o programa abre o editor de posições (schemas v1/v2
+  abaixo continuam valendo).
+
+O `.json` gerado é um schema v2 com `"origem": "marcadores"`, blocos do tipo
+`paragrafo` com `"formato": "html"` e um mapa `"marcadores"` com a escolha de
+cada um.
+
+---
+
+## Onde ficam os arquivos do usuário
+
+| Sistema | Pasta de dados |
+|---|---|
+| Windows | `%APPDATA%\GeradorCertificados\` |
+| macOS | `~/Library/Application Support/GeradorCertificados/` |
+| Linux | `~/.config/GeradorCertificados/` |
+
+Dentro dela: `modelos/` (PDF + JSON), `fontes/`, `saida/<AAAA-MM-DD_HHMM_evento>/`,
+`assinaturas/`, `config_evento.json`. A variável de ambiente
+`GERADOR_CERTIFICADOS_DADOS` troca a pasta (usada pelos testes).
+
+## Gerar o `.exe`
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+```
+
+Saída em `dist\GeradorCertificados\`. Detalhes no README, seção "Como
+construir o executável".
 
 ## Unidades: PONTOS, não pixels
 
@@ -189,6 +265,7 @@ Renderiza texto corrido com quebra automática de linha dentro de um retângulo.
 | `cor` | `string` | `"#000000"` | Cor em `#RRGGBB`. |
 | `alinhamento` | `"justify"` \| `"left"` \| `"center"` \| `"right"` | `"justify"` | Alinhamento do parágrafo. |
 | `espacamento_linhas` | `float` | `1.2` | Multiplicador de espaçamento entre linhas (ex.: `1.3` = 130%). |
+| `mascara` | `[x0, y0, x1, y1]` | *(ausente)* | **Opcional.** Retângulo pintado de branco antes de escrever. Ver "Máscara opcional". |
 
 #### `"tipo": "linha"`
 
@@ -204,6 +281,68 @@ inline no campo `texto`.
 | `fonte` | `string` | `"helv"` | Nome interno do PyMuPDF ou caminho de arquivo de fonte. |
 | `tamanho` | `float` | `14.0` | Tamanho da fonte em pontos. |
 | `cor` | `string` | `"#212121"` | Cor em `#RRGGBB`. |
+| `mascara` | `[x0, y0, x1, y1]` | *(ausente)* | **Opcional.** Área extra a apagar antes de escrever; o placeholder que colidir com a escrita já sai sozinho. Ver "Máscara opcional". |
+
+---
+
+### Máscara opcional (`mascara`)
+
+Disponível nos tipos `"linha"` e `"paragrafo"`. É um retângulo
+`[x0, y0, x1, y1]` **em pontos**, preenchido de branco **antes** de o
+texto novo ser escrito, servindo para **apagar o texto original do
+template** naquela região.
+
+Serve ao caso mais comum de certificado com texto duplicado: o PDF traz um
+placeholder impresso (ex.: `[Nome e Cargo do Coordenador do Evento]`) e o
+bloco escreve o valor real por cima, mas o original continua visível atrás.
+
+- No tipo `"linha"` a máscara é aplicada antes de escrever as linhas.
+- No tipo `"paragrafo"` a `mascara` **substitui** o `retangulo` como área a
+  apagar (a caixa em que o texto flui continua sendo o `retângulo`) — às
+  vezes a área a apagar é maior que a área de texto.
+
+#### Remoção automática do placeholder colidente
+
+Bloco `"linha"` **não depende da `mascara` para não sair sobreposto**.
+Antes de escrever, o gerador mede a caixa da escrita nova e apaga qualquer
+span do template que colidir com ela (mais 4 pt de folga em cada lado).
+Assim:
+
+- JSON antigo, **sem** `mascara`: os placeholders `[Data de emissão]` e
+  `[Nome e Cargo do Coordenador do Evento]` são removidos sozinhos — era
+  esse o bug que deixava os dois textos empilhados na mesma faixa.
+- Bloco em região vazia: nada é apagado (a remoção só acontece quando há
+  colisão real).
+- Com `mascara`: as duas coisas valem — a região declarada **mais** o
+  texto colidente. A `mascara` serve para apagar uma área maior que a
+  própria colisão.
+
+#### A `mascara` é opcional
+
+Se o JSON não tem `mascara`, o bloco é renderizado normalmente (o
+placeholder colidente ainda é removido, conforme acima). Nenhum JSON
+antigo precisa ser reescrito.
+
+Exemplo (bloco `"linha"` sobre um placeholder do template):
+
+```json
+"coordenador": {
+  "tipo": "linha",
+  "x": 421,
+  "y": 580,
+  "ancora": "center",
+  "texto": "{coordenador}\n{cargo_coordenador}",
+  "fonte": "tiro",
+  "tamanho": 12,
+  "cor": "#000000",
+  "mascara": [230.0, 556.0, 612.0, 612.0]
+}
+```
+
+Na aba **Editar Template** da interface o campo existe como a opção
+**"Apagar texto original nesta região (máscara)"** (em blocos `"linha"`) e
+**"Aplicar máscara em região diferente do retângulo"** (em blocos
+`"paragrafo"`), que liberam os Spinboxes X0/Y0/X1/Y1.
 
 ---
 

@@ -11,25 +11,33 @@ Regras de conduta do teste:
     - Não aborta no primeiro erro. Cada etapa é registrada como OK ou FALHA e
       o teste continua, para que uma execução mostre TODAS as falhas de uma vez.
     - Códigos de saída: 0 se tudo passou, 1 se alguma etapa falhou.
-    - Nada é criado fora de `saida/` e `templates/`, e tudo o que for criado é
-      removido no final — inclusive quando o teste é interrompido.
+    - Roda numa pasta de dados TEMPORÁRIA (variável de ambiente
+      GERADOR_CERTIFICADOS_DADOS, definida antes de importar `src`): os
+      modelos, a saída e a configuração reais do usuário não são lidos nem
+      alterados, e o resultado não depende do que já existe em `saida/`.
+      A pasta temporária é apagada no final, mesmo com o teste interrompido.
 
 Etapas:
     1. Ambiente        — pastas do projeto e modelo disponível
     2. Dados           — CSV falso, tratamento e estatísticas de presença
     3. Templates       — listagem, carregamento e pré-visualização
     4. Geração unitária— um certificado, com o nome conferido no texto do PDF
-    5. Geração em lote— três certificados, callback de progresso conferido
+    5. Geração em lote— três certificados numa pasta de execução nova,
+                         pares (participante, caminho) e callback conferidos
     6. União           — PDF único com uma página por participante
-    7. Sobrescrita     — arquivo repetido ganha sufixo, sem apagar o anterior
+    7. Sobrescrita     — mesmo nome substitui; só homônimos do mesmo lote
+                         ganham sufixo "_2"
     8. Limpeza         — devolve o repositório ao estado inicial
 """
 
 from __future__ import annotations
 
 import io
+import os
+import re
 import shutil
 import sys
+import tempfile
 import time
 import traceback
 from collections.abc import Callable
@@ -43,9 +51,14 @@ RAIZ_PROJETO = Path(__file__).resolve().parent.parent
 if str(RAIZ_PROJETO) not in sys.path:
     sys.path.insert(0, str(RAIZ_PROJETO))
 
+# Pasta de dados temporária: precisa existir ANTES do import de `src`, porque
+# as constantes abaixo (e alguns módulos) calculam as pastas no import.
+PASTA_DADOS_TEMPORARIA = Path(tempfile.mkdtemp(prefix="smoke_certificados_"))
+os.environ["GERADOR_CERTIFICADOS_DADOS"] = str(PASTA_DADOS_TEMPORARIA)
+
 import pymupdf  # noqa: E402 - import após o ajuste do caminho, por necessidade
 
-from src import dados, gerador, templates  # noqa: E402
+from src import armazenamento, dados, gerador, templates  # noqa: E402
 from src.dados import Participante  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -64,17 +77,20 @@ TEMPO_MAXIMO = 30.0
 TENTATIVAS_REMOCAO = 5
 INTERVALO_REMOCAO = 0.3
 
-# Pastas do projeto.
-PASTA_TEMPLATES = RAIZ_PROJETO / "templates"
-PASTA_SAIDA = RAIZ_PROJETO / "saida"
+# Pastas usadas pelo teste: as do programa, resolvidas dentro da pasta de dados
+# temporária. Na primeira chamada, o modelo de `templates/` do projeto é
+# copiado para lá (se existir); senão o teste cria um modelo sintético.
+PASTA_TEMPLATES = armazenamento.obter_pasta_modelos()
+PASTA_SAIDA = armazenamento.obter_pasta_saida_padrao()
 
-# Modelo sintético, criado só quando `templates/` está vazia. O prefixo `_`
-# faz o arquivo ser ignorado por `templates.listar_modelos()`, então ele nunca
-# aparece na interface nem em uma listagem normal.
+# Modelo sintético, criado só quando a pasta de modelos está vazia. O prefixo
+# `_` faz o arquivo ser ignorado por `templates.listar_modelos()`, então ele
+# nunca aparece na interface nem em uma listagem normal.
 NOME_MODELO_SINTETICO = "_smoke.pdf"
 
-# Planilha de mentira, gravada dentro de `saida/` porque `dados.carregar_csv`
-# trabalha com arquivos (e nada é criado fora de `saida/` ou `templates/`).
+# Planilha de mentira, gravada dentro da pasta de saída porque
+# `dados.carregar_csv` trabalha com arquivos (e nada é criado fora das pastas
+# do programa).
 NOME_CSV_FALSO = "_smoke_participantes.csv"
 
 # PDF único do teste de união.
@@ -96,11 +112,12 @@ LINHAS_CSV = (
 )
 
 # Quantidade de linhas esperadas depois do tratamento: 5 menos a linha sem
-# e-mail, menos a duplicata.
-TOTAL_TRATADOS_ESPERADO = 3
+# e-mail. "Bruno Costa Sobrinho" divide o e-mail com "Bruno Costa", mas é
+# outra pessoa: desde a Fase 4 fica (a revisão avisa "duplicado").
+TOTAL_TRATADOS_ESPERADO = 4
 
 # Participantes confirmados na etapa 2 (Ana, João e Bruno; Carla foi
-# descartada por não ter e-mail e a duplicata do Bruno foi removida).
+# descartada por não ter e-mail e o Bruno Sobrinho não assistiu completo).
 TOTAL_PRESENTES_ESPERADO = 3
 
 # Configuração usada em todas as gerações do teste.
@@ -329,7 +346,7 @@ def _texto_centralizado(
 
 def _criar_pdf_sintetico(caminho: Path) -> None:
     """
-    Gera um PDF de modelo A4 paisagem, para quando `templates/` está vazia.
+    Gera um PDF de modelo A4 paisagem, para quando a pasta de modelos está vazia.
 
     O arquivo tem moldura, um título e marcadores `{{campo}}`: o gerador
     escreve os textos por cima, e o `{{nome}}` sozinho já permite conferir a
@@ -363,35 +380,6 @@ def _criar_pdf_sintetico(caminho: Path) -> None:
         documento.save(str(caminho), garbage=3, deflate=True)
     finally:
         documento.close()
-
-
-def _remover_familia(caminho_base: Path) -> list[Path]:
-    """
-    Remove um arquivo e todas as suas variantes com sufixo numérico.
-
-    O gerador não sobrescreve: a segunda vez que o mesmo participante é gerado
-    o arquivo vira `nome_2.pdf`, a terceira vez `nome_3.pdf`. Para a etapa de
-    sobrescrita começar do zero, é preciso remover a família inteira — e só
-    ela: um sufixo de texto (`nome_antigo.pdf`) é de outro arquivo e fica.
-
-    Args:
-        caminho_base: Arquivo de referência; o nome base da família.
-
-    Returns:
-        list[Path]: Os arquivos efetivamente removidos.
-    """
-    removidos: list[Path] = []
-    prefixo = caminho_base.stem
-
-    for candidato in sorted(caminho_base.parent.glob(f"{prefixo}*{caminho_base.suffix}")):
-        sufixo = candidato.stem[len(prefixo) :].removeprefix("_")
-        if sufixo and not sufixo.isdigit():
-            continue
-        if not _tentar_remover(candidato):
-            raise FalhaEtapa(f"não foi possível liberar o arquivo anterior: {candidato.name}")
-        removidos.append(candidato)
-
-    return removidos
 
 
 def _texto_da_primeira_pagina(caminho: Path) -> str:
@@ -488,13 +476,16 @@ class SmokeTest:
         modelos = templates.listar_modelos()
         if modelos:
             self._caminho_modelo = PASTA_TEMPLATES / modelos[0]
-            return f"{len(modelos)} modelo(s) em templates/; usando '{modelos[0]}'"
+            return f"{len(modelos)} modelo(s) na pasta de modelos; usando '{modelos[0]}'"
 
         caminho = PASTA_TEMPLATES / NOME_MODELO_SINTETICO
         _criar_pdf_sintetico(caminho)
         self.criado_por_mim.add(caminho)
         self._caminho_modelo = caminho
-        return f"templates/ estava vazia; criado o modelo sintético {NOME_MODELO_SINTETICO}"
+        return (
+            "a pasta de modelos estava vazia; criado o modelo sintético "
+            f"{NOME_MODELO_SINTETICO}"
+        )
 
     # -- Etapa 2 ---------------------------------------------------------
     def _etapa2_dados(self) -> str:
@@ -591,7 +582,7 @@ class SmokeTest:
         if not caminho.is_file():
             raise FalhaEtapa(f"o PDF não foi criado: {caminho}")
         if caminho.parent.resolve() != PASTA_SAIDA.resolve():
-            raise FalhaEtapa(f"o PDF foi gravado fora de saida/: {caminho}")
+            raise FalhaEtapa(f"o PDF foi gravado fora da pasta de saída: {caminho}")
 
         texto = _texto_da_primeira_pagina(caminho)
         if participante.nome not in texto:
@@ -634,7 +625,18 @@ class SmokeTest:
             CONFIG_GERACAO,
             callback_progresso=registrar,
         )
-        self._lote = [Path(caminho) for caminho in resultado.sucesso]
+        self._lote = [Path(caminho) for caminho in resultado.caminhos]
+
+        pasta_execucao = Path(resultado.pasta)
+        if pasta_execucao.parent.resolve() != PASTA_SAIDA.resolve():
+            raise FalhaEtapa(f"a pasta da execução não está dentro da saída: {pasta_execucao}")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{4}_.+", pasta_execucao.name):
+            raise FalhaEtapa(f"nome inesperado da pasta da execução: {pasta_execucao.name}")
+        for item, participante in zip(resultado.sucesso, self.participantes):
+            if item.participante is not participante:
+                raise FalhaEtapa("o par (participante, caminho) não preserva o participante")
+            if Path(item.caminho).parent != pasta_execucao:
+                raise FalhaEtapa(f"PDF fora da pasta da execução: {item.caminho}")
 
         if resultado.erros:
             raise FalhaEtapa(f"erros no lote: {resultado.erros}")
@@ -652,7 +654,10 @@ class SmokeTest:
                     f"progresso com nome inesperado: '{nome}' != '{self._nomes[indice - 1]}'"
                 )
 
-        return f"{len(resultado.sucesso)} PDF(s) gerados, callback com {len(chamadas)} chamadas"
+        return (
+            f"{len(resultado.sucesso)} PDF(s) em {pasta_execucao.name}/, "
+            f"callback com {len(chamadas)} chamadas"
+        )
 
     # -- Etapa 6 ---------------------------------------------------------
     def _etapa6_uniao(self) -> str:
@@ -687,48 +692,46 @@ class SmokeTest:
     # -- Etapa 7 ---------------------------------------------------------
     def _etapa7_sobrescrita(self) -> str:
         """
-        Confere que arquivo repetido ganha sufixo em vez de ser apagado.
+        Confere a política de nomes: substituir, e sufixo só para homônimos.
 
-        Este participante já foi gerado na etapa 4 e de novo na etapa 5 (que
-        produziu o `_2`), então a família inteira é removida antes das duas
-        chamadas: assim a primeira volta a produzir o nome base e a segunda tem
-        que produzir o `_2`.
+        1. Gerar duas vezes o mesmo participante (chamada avulsa) grava no
+           MESMO arquivo, sem acumular "_2", "_3".
+        2. Num lote, dois participantes DIFERENTES com o mesmo nome geram
+           `nome.pdf` e `nome_2.pdf` na mesma pasta de execução.
 
         Returns:
-            str: Observação com os dois nomes de arquivo.
+            str: Observação com os nomes de arquivo.
         """
         self._exigir(self.modelo, "a etapa 3 (templates) não carregou o modelo")
         self._exigir(
             self.participantes, "a etapa 2 (dados) não produziu participantes para gerar"
         )
-        base = self._exigir(
-            self._unico, "a etapa 4 (geração unitária) não criou o certificado de referência"
-        )
 
         participante = self.participantes[0]
-        _remover_familia(base)
-
         primeiro = Path(gerador.gerar_certificado(participante, self.modelo, CONFIG_GERACAO))
-        if not primeiro.is_file():
-            raise FalhaEtapa(f"a primeira geração não criou {primeiro}")
-
-        tamanho_antes = primeiro.stat().st_size
-
         segundo = Path(gerador.gerar_certificado(participante, self.modelo, CONFIG_GERACAO))
-        if not segundo.is_file():
-            raise FalhaEtapa(f"a segunda geração não criou {segundo}")
+        if primeiro != segundo:
+            raise FalhaEtapa(f"a segunda geração criou outro arquivo: {segundo.name}")
+        sufixados = sorted(p.name for p in primeiro.parent.glob(f"{primeiro.stem}_*.pdf"))
+        if sufixados:
+            raise FalhaEtapa(f"sufixos acumulados na pasta de saída: {sufixados}")
 
-        if primeiro == segundo:
-            raise FalhaEtapa("a segunda geração sobrescreveu o arquivo anterior")
-        if segundo.name != f"{primeiro.stem}_2{primeiro.suffix}":
-            raise FalhaEtapa(
-                f"sufixo inesperado: '{segundo.name}' em vez de '{primeiro.stem}_2{primeiro.suffix}'"
-            )
-        if not primeiro.is_file() or primeiro.stat().st_size != tamanho_antes:
-            raise FalhaEtapa("o arquivo original foi alterado pela segunda geração")
+        homonimo_a = Participante(nome="Ana Souza", email="ana.a@exemplo.com")
+        homonimo_b = Participante(nome="Ana Souza", email="ana.b@exemplo.com")
+        lote = gerador.gerar_certificados([homonimo_a, homonimo_b], self.modelo, CONFIG_GERACAO)
+        if lote.erros:
+            raise FalhaEtapa(f"erros no lote de homônimos: {lote.erros}")
+        nomes = [Path(item.caminho).name for item in lote.sucesso]
+        if len(set(nomes)) != 2 or not nomes[1].endswith("_2.pdf"):
+            raise FalhaEtapa(f"homônimos deveriam gerar nome e nome_2: {nomes}")
+        if [item.participante.email for item in lote.sucesso] != [
+            homonimo_a.email,
+            homonimo_b.email,
+        ]:
+            raise FalhaEtapa("os PDFs dos homônimos não ficaram com o participante certo")
 
-        self._par_sobrescrita = (primeiro, segundo)
-        return f"{primeiro.name} e {segundo.name} coexistem"
+        self._par_sobrescrita = tuple(Path(item.caminho) for item in lote.sucesso)
+        return f"{primeiro.name} substituído; homônimos: {nomes[0]} e {nomes[1]}"
 
     # -- Etapa 8 ---------------------------------------------------------
     def _etapa8_limpeza(self) -> str:
@@ -759,14 +762,14 @@ class SmokeTest:
             if alvo.exists():
                 limpar(alvo)
 
-        # Varredura final: qualquer PDF, CSV ou pasta que tenha aparecido em
-        # saida/ e não estava na fotografia inicial.
+        # Varredura final: qualquer PDF, CSV ou pasta que tenha aparecido na
+        # pasta de saída e não estava na fotografia inicial.
         for atual in sorted(_fotografia(PASTA_SAIDA), key=lambda p: len(str(p)), reverse=True):
             if atual in self.antes_saida:
                 continue
             limpar(atual)
 
-        # Em templates/, só o modelo sintético é nosso.
+        # Na pasta de modelos, só o modelo sintético é nosso.
         for atual in sorted(_fotografia(PASTA_TEMPLATES), key=lambda p: len(str(p)), reverse=True):
             if atual in self.antes_templates:
                 continue
@@ -780,7 +783,13 @@ class SmokeTest:
         if removidos:
             print("Arquivos removidos:")
             for alvo in removidos:
-                print(f"  - {alvo.relative_to(RAIZ_PROJETO)}")
+                # Os arquivos moram na pasta de dados do usuário, que fica fora
+                # do projeto: o caminho é impresso inteiro quando não dá para
+                # encurtá-lo em relação à raiz do projeto.
+                try:
+                    print(f"  - {alvo.relative_to(RAIZ_PROJETO)}")
+                except ValueError:
+                    print(f"  - {alvo}")
 
         if pendentes:
             raise FalhaEtapa(
@@ -801,14 +810,14 @@ class SmokeTest:
         self.relatorio.executar("Geração unitária: nome dentro do PDF", self._etapa4_geracao_unitaria)
         self.relatorio.executar("Geração em lote: resultados e progresso", self._etapa5_geracao_lote)
         self.relatorio.executar("União: PDF único com todas as páginas", self._etapa6_uniao)
-        self.relatorio.executar("Sobrescrita: sufixo _2 sem apagar o original", self._etapa7_sobrescrita)
+        self.relatorio.executar("Sobrescrita: substitui; _2 só para homônimos", self._etapa7_sobrescrita)
 
     def finalizar(self) -> None:
         """
         Roda a etapa de limpeza e imprime a confirmação do repositório.
         """
         self.relatorio.executar("Limpeza: remover tudo o que o teste criou", self._etapa8_limpeza)
-        print("Limpeza concluída. Repositório intacto.")
+        print("Limpeza concluída. Pasta de dados real não foi usada.")
 
 
 def main() -> int:
@@ -835,6 +844,7 @@ def main() -> int:
         print(traceback.format_exc().rstrip())
     finally:
         teste.finalizar()
+        shutil.rmtree(PASTA_DADOS_TEMPORARIA, ignore_errors=True)
 
     return teste.relatorio.resumir()
 

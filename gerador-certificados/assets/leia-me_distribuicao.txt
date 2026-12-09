@@ -1,0 +1,113 @@
+GERADOR DE CERTIFICADOS
+Projeto Educação Química em Debate (EQD)
+
+Este arquivo é o LEIA-ME da versão pronta para distribuição. Ele acompanha
+a pasta do programa e pode ser copiado para onde você quiser.
+
+
+O QUE É
+--------
+Um programa de computador que gera certificados em PDF, em lote, a partir
+de:
+
+  - uma PLANILHA de participantes (exportada do Google Forms, em .csv, ou
+    uma planilha .xlsx do Excel); e
+  - um MODELO de certificado (um PDF seu, com os campos posicionados).
+
+Cada participante presente recebe um arquivo PDF na pasta de saída, com o
+nome já tratado (acentos, letras maiúsculas etc.).
+
+
+COMO USAR
+----------
+  1. Dê dois cliques em "GeradorCertificados.exe". Não é preciso instalar
+     nada nem ter internet.
+
+  2. Na primeira execução aparece a janela de boas-vindas, com os três
+     passos abaixo. Ela cria um MODELO DE EXEMPLO para você testar sem
+     depender de arquivo nenhum.
+
+  3. MODELO — clique em "Importar modelo..." e escolha o PDF do seu
+     certificado. Se o PDF tiver os campos escritos entre colchetes, como
+     [Nome do Participante] e [Data de emissão], o programa os encontra e
+     mostra um seletor para cada um; a escolha é salva sozinha. Se houver um
+     arquivo .json com o mesmo nome ao lado do PDF, ele é importado junto.
+
+  4. PLANILHA — clique em "Selecionar CSV..." e escolha a exportação da
+     planilha de participantes.
+
+  5. DADOS DO EVENTO — preencha nome da palestra, data, carga horária,
+     cidade etc. Uma única vez por palestra; o programa lembra na próxima.
+
+  6. GERAÇÃO — clique em "GERAR TODOS". Antes de gerar, a janela
+     "Conferir antes de gerar" mostra a frase do certificado com um nome de
+     exemplo e a lista de quem vai receber (nome, e-mail e avisos), para
+     corrigir o que precisar. Confirme, e os PDFs aparecem numa pasta nova
+     dentro de "saida" (uma por execução); o botão ao lado abre essa pasta.
+
+  A qualquer momento, o botão "Ajuda" no topo da janela abre a ajuda
+  completa, com os caminhos das pastas e a lista de campos que o modelo
+  aceita.
+
+
+ONDE FICA O QUE É GRAVADO
+--------------------------
+Tudo o que você cadastra fica numa pasta sua, FORA da pasta do programa —
+reinstalar ou mover a pasta do programa não apaga nada.
+
+  Windows:  %APPDATA%\GeradorCertificados\
+  Linux:    ~/.config/GeradorCertificados/
+  macOS:    ~/Library/Application Support/GeradorCertificados/
+
+  Conteúdo:
+    modelos\       seus modelos de certificado (PDF + JSON)
+    saida\         certificados gerados
+    fontes\        fontes .ttf/.otf/.ttc que você importar
+    assinaturas\   imagem da assinatura da coordenadora
+    config_evento.json   dados do evento preenchidos no passo 5
+    recentes.json  último arquivo escolhido para cada tipo
+
+O caminho exato também aparece na janela de Ajuda, com um botão para copiá-lo.
+
+
+ARQUIVOS DESTA PASTA
+--------------------
+  GeradorCertificados.exe   o programa (dê dois cliques para abrir)
+  _internal\                arquivos de apoio do programa — NÃO apague
+  icone.ico                 ícone do programa
+  instalar_atalho.bat       cria um atalho na Área de Trabalho (opcional)
+  leia-me_distribuicao.txt  este arquivo
+
+Para instalar um atalho: clique com o botão direito em
+"instalar_atalho.bat" e escolha "Executar como administrador" (ou simples
+"Executar", se preferir o atalho só para o seu usuário).
+
+
+PRIVACIDADE
+-----------
+Gerar certificados funciona 100% offline: planilha, nomes, e-mails e
+certificados ficam somente no seu computador.
+
+A internet só é usada se você usar a aba "Enviar por e-mail": aí cada
+certificado vai, pelo Gmail da conta que você autorizar, para o e-mail da
+própria pessoa. O programa só tem permissão para ENVIAR (não lê a sua
+caixa). Antes, use "Enviar teste para mim". O registro do que foi enviado
+fica em send_log.csv, na pasta da execução; enviar de novo pula quem já
+recebeu. Limite: o programa para em 400 e-mails em 24 horas (o Gmail
+aceita cerca de 500 em 24 horas corridas) e diz a partir de quando dá para
+continuar. Se a resposta do Gmail não chegar, o e-mail fica "incerto" e
+não é reenviado sozinho: confira a pasta Enviados do Gmail antes.
+
+A configuração da conta Google (credentials.json) está explicada no
+README do projeto, seção "Enviar por e-mail (Gmail)".
+
+
+SE ALGO DER ERRADO
+------------------
+  - O programa não abre: confira se a pasta "_internal" está ao lado do
+    .exe. Se Windows reclamar de biblioteca, instale a "Microsoft Visual
+    C++ Redistributable" (versão mais recente, x64).
+  - A planilha não carrega: o arquivo precisa ser .csv (UTF-8, vírgula ou
+    ponto e vírgula) ou .xlsx, com coluna de e-mail.
+  - O certificado sai com o texto errado: o modelo é editável na aba
+    "Editar Template" — as posições ficam no .json ao lado do PDF.
