@@ -36,9 +36,12 @@ Decisões de arquitetura
   que uma pessoa espera ao posicionar um texto numa tela. A conversão para
   *baseline* acontece em `_calcular_baseline`, imediatamente antes de escrever.
 
-* **Blocos "paragrafo" (v2) usam `insert_textbox`**, que faz wrap automático e
-  suporta justificação. A área é mascarada com um retângulo branco antes de
-  escrever, limpando texto pré-existente do template.
+* **Blocos "paragrafo" (v2)**: o texto antigo do template é REMOVIDO por
+  redação (sem retângulo branco: imagens e fundos coloridos ficam intactos).
+  Modelos importados por marcadores (`formato: "html"`) são escritos com
+  `insert_htmlbox`, que preserva negrito inline e usa a fonte do arquivo em
+  `fontes/`; os demais com `insert_textbox`. Nos dois casos, um texto que
+  não cabe encolhe até `escala_minima_fonte` (70%) antes de falhar.
 
 * **Fontes internas do PyMuPDF são o padrão.** `helv`/`tiro`/`cour` funcionam
   sem nenhum arquivo instalado. Só caímos para `.ttf`/`.otf` quando o campo
@@ -95,6 +98,7 @@ import pymupdf
 
 from .armazenamento import obter_pasta_dados, obter_pasta_fontes, obter_pasta_saida_padrao
 from .caminhos import dados_usuario
+from . import marcadores
 from .dados import Participante
 from .templates import (
     EXTENSOES_FONTE,
@@ -229,6 +233,10 @@ class ConfiguracaoGeracao:
             Re-executar no mesmo minuto reaproveita a mesma subpasta.
         nome_execucao: Rótulo da subpasta da execução. Vazio = nome da
             palestra (dados_evento), ou nome_evento, ou "certificados".
+        escala_minima_fonte: Piso da redução automática da fonte quando um
+            texto (um nome longo, por exemplo) não cabe no bloco "paragrafo":
+            0.7 = pode encolher até 70% do tamanho original. Abaixo disso a
+            geração daquele participante falha com uma mensagem clara.
         dados_evento: Dicionário de valores para substituição de placeholders
             no schema v2. Exemplo: {"palestra": "Mesa Redonda", "cidade": "SP"}.
             Se vazio (padrão), todos os placeholders v2 são substituídos por "".
@@ -245,6 +253,7 @@ class ConfiguracaoGeracao:
     dados_evento: dict[str, str] = field(default_factory=dict)
     pasta_por_execucao: bool = True
     nome_execucao: str = ""
+    escala_minima_fonte: float = marcadores.ESCALA_MINIMA_PADRAO
 
 
 @dataclass(eq=False)
@@ -808,6 +817,13 @@ def _montar_contexto(participante: "Participante", config: ConfiguracaoGeracao) 
     if not ctx.get("palestra"):
         ctx["palestra"] = _limpar_texto(getattr(participante, "palestra", ""))
 
+    # Marcador único "[Nome e Cargo do Coordenador]": junta os dois sem
+    # deixar um " - " pendurado quando um deles está vazio.
+    if not ctx.get("coordenador_e_cargo"):
+        ctx["coordenador_e_cargo"] = " - ".join(
+            valor for valor in (ctx.get("coordenador", ""), ctx.get("cargo_coordenador", "")) if valor
+        )
+
     return ctx  # type: ignore[return-value]
 
 
@@ -979,38 +995,19 @@ def _estilo_herdado(
 
 def _mascarar_regiao(pagina: pymupdf.Page, mascara: Any) -> None:
     """
-    Apaga o conteúdo impresso do template na região da máscara.
+    Remove o TEXTO do template na região da máscara, sem cobrir nada.
 
-    São DOIS passos, porque um só não basta:
-
-        1. `draw_rect(fill=branco)` pinta a faixa — é o que se VÊ na saída.
-        2. A redação (`add_redact_annot` + `apply_redactions`) remove de fato
-           o objeto de texto daquela região — é o que faz `page.get_text()`
-           deixar devolver o placeholder antigo. Um retângulo branco sozinho
-           não apaga nada da extração: ele apenas cobre, e o texto do
-           template continua existindo por baixo, pronto para aparecer de
-           novo em qualquer leitura automática do PDF.
-
-    As opções `images=PDF_REDACT_IMAGE_NONE` e
-    `graphics=PDF_REDACT_LINE_ART_NONE` preservam imagens e desenhos que
-    toquem a região (molduras, tarjas, logotipos): o que sai é só o texto.
+    Antes, um retângulo branco era pintado por cima: isso escondia o texto
+    só visualmente (ele continuava no PDF) e quebrava modelos com fundo
+    colorido ou imagem atrás do texto. Agora é só redação
+    (`add_redact_annot` + `apply_redactions`) com imagens e desenhos
+    preservados — ver `marcadores.remover_texto`.
 
     Args:
         pagina: Página de destino.
         mascara: `[x0, y0, x1, y1]` em pontos.
     """
-    rect = pymupdf.Rect(*mascara[:4])
-
-    pagina.draw_rect(rect, color=None, fill=(1.0, 1.0, 1.0))
-
-    # fill=None: a redação não pinta nada por cima — o branco acima já
-    # cuidou disso; ela serve só para apagar o texto.
-    pagina.add_redact_annot(rect, fill=None)
-    pagina.apply_redactions(
-        images=pymupdf.PDF_REDACT_IMAGE_NONE,
-        graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
-        text=pymupdf.PDF_REDACT_TEXT_REMOVE,
-    )
+    marcadores.remover_texto(pagina, [list(mascara)[:4]])
 
 
 def _retangulo_escrita(
@@ -1199,6 +1196,45 @@ def _renderizar_bloco_linha(
         )
 
 
+def _medir_textbox(
+    largura: float,
+    altura: float,
+    texto: str,
+    fonte: str,
+    tamanho: float,
+    alinhamento: int,
+    espacamento: float,
+) -> float:
+    """
+    Testa, numa página descartável, se o texto cabe na caixa.
+
+    `insert_textbox` não tem modo "só medir"; testar fora da página real
+    evita deixar rastros nela a cada tentativa da redução automática.
+
+    Returns:
+        float: Retorno do `insert_textbox` (negativo = não coube).
+    """
+    documento = pymupdf.open()
+    try:
+        pagina = documento.new_page(width=largura + 10, height=altura + 10)
+        nome = fonte
+        if Path(fonte).suffix.lower() in EXTENSOES_FONTE:
+            pagina.insert_font(fontname="CFM", fontfile=fonte)
+            nome = "CFM"
+        return float(
+            pagina.insert_textbox(
+                pymupdf.Rect(0, 0, largura, altura),
+                texto,
+                fontname=nome,
+                fontsize=tamanho,
+                align=alinhamento,
+                lineheight=espacamento,
+            )
+        )
+    finally:
+        documento.close()
+
+
 def _renderizar_bloco_paragrafo(
     pagina: pymupdf.Page,
     nome_bloco: str,
@@ -1206,28 +1242,24 @@ def _renderizar_bloco_paragrafo(
     contexto: dict[str, str],
     aliases: dict[str, str],
     estilo: dict[str, Any] | None = None,
+    escala_minima: float = marcadores.ESCALA_MINIMA_PADRAO,
 ) -> float:
     """
     Renderiza um bloco do tipo 'paragrafo' (schema v2).
 
-    Fluxo:
-        1. Mascara a área com um fill branco (apaga texto do template).
-        2. Substitui os placeholders pelo contexto do participante.
-        3. Escreve com `page.insert_textbox`, com wrap automático e alinhamento.
+    Dois formatos:
 
-    A máscara da etapa 1 é o retângulo declarado no bloco, exceto quando o
-    JSON traz a chave opcional `mascara`: nesse caso vale a `mascara`, porque
-    a área a apagar nem sempre coincide com a caixa em que o texto deve
-    fluir (o texto cabe num retângulo menor, mas o placeholder impresso ocupa
-    uma faixa maior). Sem `mascara`, o comportamento é o de sempre: pinta o
-    próprio `retangulo`.
+    * `formato: "html"` (modelos importados por marcadores): o texto aceita
+      `<b>`/`<i>` e é escrito com `insert_htmlbox`, com a fonte do arquivo
+      em `fontes/` (ou uma substituta). O texto do template já foi removido
+      antes, pelas `areas_remocao` (ver `gerar_certificado`).
+    * texto simples (modelos antigos): remove o texto do template no
+      retângulo (ou na `mascara`) por redação, sem pintar nada por cima, e
+      escreve com `insert_textbox`.
 
-    A detecção de estilo acontece ANTES da máscara: `detectar_estilo_em()` lê o
-    PDF do disco, não a página em memória, mas ler antes mantém a ordem do
-    fluxo explícita caso a detecção passe a usar a página no futuro.
-
-    Quando o bloco não declara `fonte`/`cor`, os valores vêm de `estilo`, o
-    estilo detectado no span do PDF original dentro do retângulo.
+    Nos dois casos, um texto que não cabe (um nome muito longo) faz a fonte
+    encolher automaticamente até `escala_minima` do tamanho original; só
+    abaixo disso a geração falha.
 
     Args:
         pagina: Página de destino.
@@ -1236,26 +1268,38 @@ def _renderizar_bloco_paragrafo(
         contexto: Dicionário de substituição dos placeholders.
         aliases: Cache de alias de fontes registradas na página.
         estilo: Estilo herdado do PDF original (fonte/tamanho/cor).
+        escala_minima: Piso da redução automática (0.7 = 70%), vindo de
+            `ConfiguracaoGeracao.escala_minima_fonte`. Um `escala_minima`
+            declarado explicitamente no bloco do JSON tem prioridade.
 
     Returns:
-        float: Espaço restante no retângulo após inserção (valor de retorno do
-            `insert_textbox`). Valor negativo indica que o texto não coube.
+        float: Escala de fonte usada (1.0 = tamanho original).
 
     Raises:
-        ValueError: Se o texto não couber no retângulo do bloco (rc < 0).
+        ValueError: Se o texto não couber nem com a fonte no piso.
     """
+    piso = float(bloco.get("escala_minima", escala_minima))
+    piso = min(1.0, max(0.05, piso))
+
+    if bloco.get("formato") == "html":
+        if not bloco.get("areas_remocao"):
+            mascara = bloco.get("mascara") or bloco.get("retangulo")
+            if mascara:
+                _mascarar_regiao(pagina, mascara)
+        return marcadores.renderizar_paragrafo_html(pagina, nome_bloco, bloco, contexto, piso)
+
     retangulo_raw = bloco.get("retangulo", [0.0, 0.0, 200.0, 100.0])
     rect = pymupdf.Rect(*retangulo_raw[:4])
 
-    # 1) Máscara para apagar conteúdo pré-existente do template.
-    #    A `mascara` explícita tem prioridade sobre o retângulo de texto.
-    mascara = bloco.get("mascara")
-    _mascarar_regiao(pagina, mascara if mascara else retangulo_raw)
+    # 1) Remove o texto do template (a `mascara` explícita tem prioridade).
+    if not bloco.get("areas_remocao"):
+        mascara = bloco.get("mascara")
+        _mascarar_regiao(pagina, mascara if mascara else retangulo_raw)
 
     # 2) Substituição dos placeholders.
     texto = _format_seguro(bloco.get("texto", ""), contexto)
     if not texto:
-        return 0.0
+        return 1.0
 
     # 3) Resolução de fonte e cor, herdando do PDF original quando ausentes.
     fonte_herdada, cor_herdada = _estilo_herdado(bloco, estilo)
@@ -1267,33 +1311,36 @@ def _renderizar_bloco_paragrafo(
     fontsize = float(bloco.get("tamanho", 14.0))
     cor = _cor_do_campo(bloco, cor_substituida=cor_herdada)
     fontname = _resolver_para_escrita(pagina, fonte, aliases)
-
-    # 4) Alinhamento.
-    alinhamento_str = bloco.get("alinhamento", "justify")
-    align = _ALINHAMENTO_PYMUPDF.get(alinhamento_str, 3)  # padrão: justify
-
+    align = _ALINHAMENTO_PYMUPDF.get(bloco.get("alinhamento", "justify"), 3)
     espacamento_linhas = float(bloco.get("espacamento_linhas", 1.2))
 
-    # 5) Inserção com wrap automático.
-    rc = pagina.insert_textbox(
+    # 4) Maior tamanho que cabe, de 2% em 2%, até o piso.
+    escala = 1.0
+    while True:
+        rc = _medir_textbox(
+            rect.width, rect.height, texto, fonte, fontsize * escala, align, espacamento_linhas
+        )
+        if rc >= 0:
+            break
+        if escala <= piso + 1e-9:
+            raise ValueError(
+                f"O texto do bloco '{nome_bloco}' não coube no retângulo nem reduzindo a "
+                f"fonte até {piso:.0%} ({fontsize * piso:.1f} pt; original {fontsize:.1f} pt). "
+                "Abrevie o texto (por exemplo, um nome muito longo), aumente o retângulo no "
+                "editor de template ou diminua o piso 'escala_minima'."
+            )
+        escala = max(piso, escala - 0.02)
+
+    pagina.insert_textbox(
         rect,
         texto,
         fontname=fontname,
-        fontsize=fontsize,
+        fontsize=fontsize * escala,
         color=cor,
         align=align,
         lineheight=espacamento_linhas,
     )
-
-    if rc < 0:
-        raise ValueError(
-            f"Texto não coube no retângulo do bloco '{nome_bloco}'. "
-            f"Reduza o tamanho da fonte (atual: {fontsize}pt) ou aumente o "
-            "retângulo no editor de template. "
-            f"(rc={rc:.1f}, retângulo={list(retangulo_raw)})"
-        )
-
-    return float(rc)
+    return escala
 
 
 def _resolver_caminho_imagem(caminho_txt: str) -> Path:
@@ -1814,13 +1861,32 @@ def gerar_certificado(
             contexto = _montar_contexto(participante, config)
             estilos = _preparar_cache_estilo(modelo) if cache_estilo is None else cache_estilo
 
+            # Remoção prévia do texto do template (modelos por marcadores):
+            # todas as áreas ANTES de escrever qualquer bloco, para que a
+            # redação de um bloco nunca apague o texto novo de outro.
+            areas = [
+                area
+                for bloco in blocos.values()
+                if bloco.get("tipo") != "imagem"
+                for area in bloco.get("areas_remocao", [])
+            ]
+            marcadores.remover_texto(pagina, areas)
+
             for nome_bloco, bloco in blocos.items():
                 if bloco.get("tipo") == "imagem":
                     continue
                 estilo = estilos.get((str(caminho), nome_bloco))
                 tipo = bloco.get("tipo", "linha")
                 if tipo == "paragrafo":
-                    _renderizar_bloco_paragrafo(pagina, nome_bloco, bloco, contexto, aliases, estilo)
+                    _renderizar_bloco_paragrafo(
+                        pagina,
+                        nome_bloco,
+                        bloco,
+                        contexto,
+                        aliases,
+                        estilo,
+                        escala_minima=config.escala_minima_fonte,
+                    )
                 else:
                     _renderizar_bloco_linha(pagina, nome_bloco, bloco, contexto, aliases, estilo)
 

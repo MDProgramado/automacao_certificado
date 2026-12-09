@@ -85,7 +85,9 @@ from typing import Any, Iterator
 
 import pymupdf
 
+from . import marcadores as _marcadores
 from .armazenamento import obter_pasta_fontes, obter_pasta_modelos
+from .marcadores import Marcador
 
 # Extensão aceita como modelo base. Nesta arquitetura, só PDF.
 EXTENSOES_MODELO = (".pdf",)
@@ -413,6 +415,31 @@ def _normalizar_bloco_paragrafo(cfg: Any) -> dict[str, Any]:
     mascara = _normalizar_mascara(cfg)
     if mascara is not None:
         bloco["mascara"] = mascara
+
+    # Chaves opcionais dos modelos importados por marcadores (ver
+    # `src/marcadores.py`). Só entram quando existem: um JSON antigo continua
+    # exatamente como era.
+    if _limpar_texto(cfg.get("formato")).lower() == "html":
+        bloco["formato"] = "html"
+    if _limpar_texto(cfg.get("fonte_negrito")):
+        bloco["fonte_negrito"] = _limpar_texto(cfg.get("fonte_negrito"))
+    if cfg.get("linha_base") is not None:
+        bloco["linha_base"] = _numero(cfg.get("linha_base"), 0.0)
+    if cfg.get("escala_minima") is not None:
+        bloco["escala_minima"] = min(1.0, max(0.05, _numero(cfg.get("escala_minima"), 0.7)))
+    if cfg.get("serifada") is not None:
+        bloco["serifada"] = _booleano(cfg.get("serifada"))
+    areas = cfg.get("areas_remocao")
+    if isinstance(areas, (list, tuple)):
+        validas = []
+        for area in areas:
+            if isinstance(area, (list, tuple)) and len(area) >= 4:
+                try:
+                    validas.append([float(v) for v in area[:4]])
+                except (TypeError, ValueError):
+                    continue
+        if validas:
+            bloco["areas_remocao"] = validas
 
     return bloco
 
@@ -847,6 +874,58 @@ def _pastas_fontes_sistema() -> list[Path]:
 # ---------------------------------------------------------------------------
 # API pública
 # ---------------------------------------------------------------------------
+def detectar_marcadores(caminho_pdf: str | Path) -> list["Marcador"]:
+    """
+    Encontra todos os marcadores "[...]" da página 1 do PDF.
+
+    Devolve, para cada marcador, a caixa (uma por linha, se ele estiver
+    quebrado em duas), a fonte, o tamanho, a cor, o parágrafo e as linhas a
+    que pertence, e o campo sugerido pelas palavras do marcador. A
+    implementação fica em `src/marcadores.py`.
+
+    Args:
+        caminho_pdf: PDF do certificado.
+
+    Returns:
+        list[Marcador]: Marcadores em ordem de leitura (vazia se não houver).
+    """
+    return _marcadores.detectar_marcadores(caminho_pdf)
+
+
+def salvar_config_por_marcadores(
+    caminho_pdf: str | Path,
+    mapeamento: dict[int, str] | None = None,
+    escala_minima: float = 0.7,
+    analise: "_marcadores.AnaliseModelo | None" = None,
+) -> str:
+    """
+    Gera e grava o JSON v2 do modelo a partir dos marcadores do PDF.
+
+    O JSON fica ao lado do PDF (mesmo nome, extensão `.json`); um JSON
+    anterior vai para `.json.bak`.
+
+    Args:
+        caminho_pdf: PDF do certificado (normalmente já na pasta de modelos).
+        mapeamento: `{índice do marcador: campo}`; ausentes = sugestão.
+        escala_minima: Piso da redução automática da fonte.
+        analise: Análise já feita do mesmo PDF (evita reler o arquivo).
+
+    Returns:
+        str: Caminho do JSON gravado.
+    """
+    caminho = Path(caminho_pdf)
+    config = _marcadores.criar_config_por_marcadores(caminho, mapeamento, escala_minima, analise)
+    caminho_json = caminho.with_suffix(".json")
+    if caminho_json.exists():
+        caminho_bak = caminho_json.with_suffix(".json.bak")
+        caminho_bak.unlink(missing_ok=True)
+        caminho_json.replace(caminho_bak)
+    with caminho_json.open("w", encoding="utf-8", newline="\n") as arquivo:
+        json.dump(config, arquivo, indent=2, ensure_ascii=False)
+        arquivo.write("\n")
+    return str(caminho_json)
+
+
 def obter_pasta_templates() -> Path:
     """
     Retorna a pasta de modelos do usuário.
