@@ -136,6 +136,18 @@ SEPARADORES_NOME = re.compile(r"([\s\-'’`])")
 # Colapsam o espaço em branco entre tokens (nomes com digitação irregular).
 ESPACOS_IRREGULARES = re.compile(r"\s+")
 
+# Validação simples de e-mail: algo@algo.dominio, sem espaços. Não tenta ser
+# completa (RFC 5322); serve para pegar erro de digitação na planilha.
+EMAIL_VALIDO = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s.]{2,}$")
+
+# Coluna interna criada por `tratar_dados` com o nome como veio da planilha
+# (antes da padronização). O prefixo "__" deixa a coluna fora da busca de
+# `localizar_coluna`, para nunca ser confundida com a coluna de nome real.
+COLUNA_NOME_ORIGINAL = "__nome_original"
+
+# Prefixo das colunas internas ignoradas por `localizar_coluna`.
+PREFIXO_COLUNA_INTERNA = "__"
+
 
 @dataclass
 class Participante:
@@ -399,6 +411,37 @@ def _nome_proprio(nome: str) -> str:
     return " ".join(saida)
 
 
+def nome_proprio(nome: str) -> str:
+    """
+    Versão pública de `_nome_proprio`: "JOÃO DA SILVA" -> "João da Silva".
+
+    Args:
+        nome: Nome em qualquer caixa.
+
+    Returns:
+        str: Nome padronizado.
+    """
+    return _nome_proprio(nome)
+
+
+def nome_sem_padronizar(nome: Any) -> str:
+    """Nome como veio, só sem espaços sobrando: "  ana   souza " -> "ana souza"."""
+    return ESPACOS_IRREGULARES.sub(" ", _limpar_texto(nome)).strip()
+
+
+def email_valido(email: Any) -> bool:
+    """
+    Diz se o e-mail tem o formato básico `usuario@dominio.ext`.
+
+    Args:
+        email: Texto do e-mail.
+
+    Returns:
+        bool: True quando o formato é aceitável.
+    """
+    return bool(EMAIL_VALIDO.match(_limpar_texto(email)))
+
+
 def _decodificar(conteudo: bytes) -> tuple[str, str]:
     """
     Decodifica os bytes do arquivo usando os encodings do Google Forms.
@@ -467,26 +510,33 @@ def _remover_duplicatas(
     dataframe: pd.DataFrame,
     coluna_email: str,
     coluna_palestra: str | None,
+    coluna_nome: str | None = None,
 ) -> pd.DataFrame:
     """
     Remove registros repetidos, mantendo a primeira ocorrência.
 
-    A chave de duplicidade é o par (e-mail, palestra), para que a mesma pessoa
-    possa receber certificados de palestras diferentes.
+    A chave de duplicidade é (e-mail, palestra) e, quando `coluna_nome` é
+    dada, também o nome (comparado sem acentos nem caixa). Assim só sai a
+    MESMA pessoa inscrita duas vezes; duas pessoas diferentes que dividem um
+    e-mail (irmãos, um e-mail institucional) ficam as duas, e a tela de
+    revisão avisa do e-mail repetido.
 
     Args:
         dataframe: DataFrame já tratado.
         coluna_email: Nome da coluna de e-mail.
         coluna_palestra: Nome da coluna de palestra, ou None se não existir.
+        coluna_nome: Nome da coluna de nome, ou None (comportamento antigo).
 
     Returns:
         pd.DataFrame: DataFrame sem duplicidades.
     """
-    chaves = [coluna_email]
+    chaves = pd.DataFrame({"email": dataframe[coluna_email].map(_limpar_texto).str.lower()})
     if coluna_palestra:
-        chaves.append(coluna_palestra)
+        chaves["palestra"] = dataframe[coluna_palestra].map(_limpar_texto)
+    if coluna_nome:
+        chaves["nome"] = dataframe[coluna_nome].map(_normalizar)
 
-    return dataframe.loc[~dataframe.duplicated(subset=chaves, keep="first")]
+    return dataframe.loc[~chaves.duplicated(keep="first").to_numpy()]
 
 
 def _mascara_presenca(dataframe: pd.DataFrame) -> tuple[pd.Series, str | None]:
@@ -578,7 +628,11 @@ def localizar_coluna(dataframe: pd.DataFrame, candidatos: Any) -> str | None:
     if not candidatos:
         return None
 
-    mapa = {normalizar_coluna(coluna): coluna for coluna in dataframe.columns}
+    mapa = {
+        normalizar_coluna(coluna): coluna
+        for coluna in dataframe.columns
+        if not str(coluna).startswith(PREFIXO_COLUNA_INTERNA)
+    }
 
     # Match exato
     for candidata in candidatos:
@@ -682,18 +736,26 @@ def carregar_csv(caminho_csv: str | Path) -> pd.DataFrame:
     return dataframe
 
 
-def tratar_dados(dataframe: pd.DataFrame) -> pd.DataFrame:
+def tratar_dados(
+    dataframe: pd.DataFrame,
+    padronizar_nomes: bool = True,
+    manter_sem_email: bool = False,
+) -> pd.DataFrame:
     """
     Limpa e padroniza a planilha antes da geração dos certificados.
 
     Regras aplicadas, nesta ordem:
         - Remove colunas totalmente vazias.
         - Aplica `strip` nas colunas de texto.
-        - Padroniza nomes com title case, preservando partículas minúsculas.
+        - Guarda o nome como veio em `__nome_original` (para a revisão).
+        - Padroniza nomes com title case, preservando partículas minúsculas
+          (só com `padronizar_nomes=True`, o padrão).
         - Normaliza o e-mail para minúsculas.
         - Se a coluna de palestra não existir, cria '_palestra' com '__UNICA__'.
-        - Remove linhas sem nome ou sem e-mail.
-        - Remove duplicidades por (e-mail, palestra), mantendo a primeira.
+        - Remove linhas sem nome e, salvo `manter_sem_email=True`, sem e-mail.
+        - Remove a MESMA pessoa repetida (nome + e-mail + palestra). Pessoas
+          diferentes com o mesmo e-mail ficam: quem avisa é a revisão.
+          A quantidade removida fica em `resultado.attrs["duplicatas_removidas"]`.
 
     A filtragem por presença NÃO acontece aqui: esse é o papel de
     `validar_participantes`.
@@ -710,6 +772,9 @@ def tratar_dados(dataframe: pd.DataFrame) -> pd.DataFrame:
 
     Args:
         dataframe: DataFrame retornado por `carregar_csv`.
+        padronizar_nomes: Aplica `nome_proprio` à coluna de nome.
+        manter_sem_email: Mantém as linhas sem e-mail (a revisão as mostra
+            como "sem e-mail" para correção).
 
     Returns:
         pd.DataFrame: Novo DataFrame tratado.
@@ -746,16 +811,24 @@ def tratar_dados(dataframe: pd.DataFrame) -> pd.DataFrame:
         dados_limpos[COLUNA_PALESTRA_UNICA] = PALESTRA_UNICA
         coluna_palestra = COLUNA_PALESTRA_UNICA
 
-    dados_limpos[coluna_nome] = dados_limpos[coluna_nome].map(_nome_proprio)
+    dados_limpos[COLUNA_NOME_ORIGINAL] = dados_limpos[coluna_nome].map(nome_sem_padronizar)
+    padronizar = _nome_proprio if padronizar_nomes else nome_sem_padronizar
+    dados_limpos[coluna_nome] = dados_limpos[coluna_nome].map(padronizar)
     dados_limpos[coluna_email] = dados_limpos[coluna_email].map(_limpar_texto).str.lower()
 
     # Descarta registros sem identificação suficiente para emitir o certificado.
-    tem_identificacao = dados_limpos[coluna_nome].ne("") & dados_limpos[coluna_email].ne("")
+    tem_identificacao = dados_limpos[coluna_nome].ne("")
+    if not manter_sem_email:
+        tem_identificacao &= dados_limpos[coluna_email].ne("")
     dados_limpos = dados_limpos.loc[tem_identificacao]
 
-    dados_limpos = _remover_duplicatas(dados_limpos, coluna_email, coluna_palestra)
+    antes = len(dados_limpos)
+    dados_limpos = _remover_duplicatas(dados_limpos, coluna_email, coluna_palestra, coluna_nome)
+    removidas = antes - len(dados_limpos)
 
-    return dados_limpos.reset_index(drop=True)
+    resultado = dados_limpos.reset_index(drop=True)
+    resultado.attrs["duplicatas_removidas"] = removidas
+    return resultado
 
 
 def validar_participantes(

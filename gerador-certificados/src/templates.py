@@ -926,6 +926,102 @@ def salvar_config_por_marcadores(
     return str(caminho_json)
 
 
+@dataclass
+class ResultadoOtimizacao:
+    """
+    Resultado de `otimizar_modelo`.
+
+    Atributos:
+        caminho: PDF do modelo (já otimizado, se valeu a pena).
+        antes / depois: Tamanhos em bytes.
+        backup: Cópia do original (`_original_<nome>.pdf`), ou None se nada mudou.
+        diferenca_media: Diferença média por canal de cor (0-255) entre as
+            páginas renderizadas em `dpi`, antes e depois.
+        imagens_reamostradas: Quantas imagens ficaram com menos pixels.
+    """
+
+    caminho: Path
+    antes: int
+    depois: int
+    backup: Path | None
+    diferenca_media: float
+    imagens_reamostradas: int
+
+    @property
+    def reducao(self) -> float:
+        """Fração economizada (0.8 = 80% menor)."""
+        return 1 - self.depois / self.antes if self.antes else 0.0
+
+
+def _diferenca_visual(original: Path, novo: Path, dpi: int) -> float:
+    with pymupdf.open(str(original)) as a, pymupdf.open(str(novo)) as b:
+        pa = a.load_page(0).get_pixmap(dpi=dpi, alpha=False)
+        pb = b.load_page(0).get_pixmap(dpi=dpi, alpha=False)
+    if (pa.width, pa.height) != (pb.width, pb.height):
+        return 255.0
+    sa, sb = pa.samples, pb.samples
+    passo = 7  # amostragem: suficiente para a média e 7x mais rápido
+    pares = list(zip(sa[::passo], sb[::passo]))
+    return sum(abs(x - y) for x, y in pares) / max(1, len(pares))
+
+
+def otimizar_modelo(
+    nome: str | Path,
+    dpi: int = 150,
+    qualidade: int = 85,
+    limite_diferenca: float = 2.0,
+) -> ResultadoOtimizacao:
+    """
+    Reduz o tamanho do PDF do modelo, UMA vez, reprocessando as imagens.
+
+    Imagens acima de `dpi` (efetivos na página) são reamostradas para `dpi`;
+    todas são recomprimidas em JPEG com `qualidade`. Texto, vetores e o JSON
+    do modelo não mudam (as coordenadas são em pontos).
+
+    Segurança:
+        - O original vira `_original_<nome>.pdf` na mesma pasta (o "_" o
+          esconde da lista de modelos); nada é apagado.
+        - Se o arquivo não ficar menor, ou se a diferença visual média em
+          `dpi` passar de `limite_diferenca`, o modelo fica como estava.
+
+    Args:
+        nome: Nome do modelo ou caminho do PDF.
+        dpi: Resolução-alvo das imagens (150 = boa para tela e impressão comum).
+        qualidade: Qualidade JPEG (0-100).
+        limite_diferenca: Diferença média máxima aceita (0-255 por canal).
+
+    Returns:
+        ResultadoOtimizacao: Tamanhos antes/depois e diferença visual.
+    """
+    caminho = _resolver_nome_modelo(nome, obter_pasta_templates(), ignorar_temporarios=False)
+    antes = caminho.stat().st_size
+    temporario = caminho.with_name(f"_otimizando_{caminho.name}")
+    try:
+        with pymupdf.open(str(caminho)) as documento:
+            pixels_antes = [img[2] * img[3] for img in documento.load_page(0).get_images(full=True)]
+            documento.rewrite_images(
+                dpi_threshold=int(dpi * 1.1), dpi_target=dpi, quality=qualidade
+            )
+            pixels_depois = [img[2] * img[3] for img in documento.load_page(0).get_images(full=True)]
+            documento.save(str(temporario), garbage=4, deflate=True)
+        depois = temporario.stat().st_size
+        diferenca = _diferenca_visual(caminho, temporario, dpi)
+        reamostradas = sum(1 for a, b in zip(pixels_antes, pixels_depois) if b < a)
+
+        if depois >= antes or diferenca > limite_diferenca:
+            return ResultadoOtimizacao(caminho, antes, antes, None, diferenca, 0)
+
+        backup = caminho.with_name(f"_original_{caminho.name}")
+        if not backup.exists():
+            caminho.replace(backup)
+        else:
+            caminho.unlink()
+        temporario.replace(caminho)
+        return ResultadoOtimizacao(caminho, antes, depois, backup, diferenca, reamostradas)
+    finally:
+        temporario.unlink(missing_ok=True)
+
+
 def obter_pasta_templates() -> Path:
     """
     Retorna a pasta de modelos do usuário.

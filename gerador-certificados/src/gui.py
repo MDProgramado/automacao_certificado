@@ -79,6 +79,7 @@ Eventos da fila
     ("preview_canonica", imagem, nome)    -- prévia redesenhada no Canvas
     ("progresso", atual, total, nome)     -- um certificado foi gerado
     ("concluido", resultado)              -- o lote terminou
+    ("otimizado", resultado | None, erro) -- "Otimizar modelo" terminou
     ("cancelado", quantidade)             -- o usuário pediu para parar
     ("log", mensagem)                     -- linha de registro
     ("aviso", mensagem)                   -- aviso não bloqueante
@@ -112,6 +113,7 @@ from typing import Any
 
 from . import armazenamento, dados, exemplo, gerador, templates
 from .gui_importar import AbaImportarModelo
+from .gui_revisao import JanelaRevisao
 from .dados import COLUNAS_PALESTRA_CANDIDATAS, PALESTRA_UNICA, Participante
 from .templates import Modelo
 
@@ -990,6 +992,9 @@ class Aplicacao(tk.Tk):
         self._ultimo_arquivo: Path | None = None
         # Pasta da última execução em lote (saida/AAAA-MM-DD_HHMM_<evento>/).
         self._ultima_pasta_execucao: Path | None = None
+        # Escolha da caixa "Padronizar nomes" da revisão, lembrada na sessão.
+        self._padronizar_nomes = True
+        self._otimizando = False
 
         # Quantas palestras a planilha tem, para o rótulo do bloco 1.
         self._total_palestras = 0
@@ -1503,6 +1508,17 @@ class Aplicacao(tk.Tk):
         )
         self._botao_atualizar_modelos.grid(row=0, column=5, sticky="e", padx=(6, 0))
 
+        self._botao_otimizar_modelo = ttk.Button(
+            quadro, text="Otimizar modelo...", width=18, command=self.otimizar_modelo
+        )
+        self._botao_otimizar_modelo.grid(row=1, column=4, sticky="ne", pady=(6, 0))
+        _criar_tooltip(
+            self._botao_otimizar_modelo,
+            "Reduz o tamanho do PDF do modelo (imagens a 150 dpi,\n"
+            "recompressão JPEG). O original fica guardado como\n"
+            "_original_<nome>.pdf na pasta de modelos.",
+        )
+
         # Miniatura do modelo, preenchida ao selecionar.
         self._rotulo_miniatura = ttk.Label(quadro, style="Miniatura.TLabel", text="")
         self._rotulo_miniatura.grid(row=1, column=5, rowspan=2, sticky="ne", pady=(6, 0))
@@ -1980,7 +1996,9 @@ class Aplicacao(tk.Tk):
         """
         try:
             dados_brutos = self._ler_planilha(caminho)
-            tratados = dados.tratar_dados(dados_brutos)
+            # Quem não tem e-mail continua na lista: a revisão antes do lote
+            # mostra a pessoa como "sem e-mail" em vez de sumir com ela.
+            tratados = dados.tratar_dados(dados_brutos, manter_sem_email=True)
         except Exception as erro:  # noqa: BLE001 - vira mensagem na interface
             self.fila_eventos.put(
                 ("erro", _mensagem_de_erro(erro, "Não foi possível ler a planilha."))
@@ -2042,6 +2060,13 @@ class Aplicacao(tk.Tk):
         self._atualizar_contagem_participantes()
         self._atualizar_estado_da_interface()
         self._log(f"Planilha carregada: {caminho.name}.", nivel="sucesso")
+        repetidas = int(getattr(tratados, "attrs", {}).get("duplicatas_removidas", 0) or 0)
+        if repetidas:
+            self._log(
+                f"{repetidas} linha(s) repetida(s) ignorada(s): mesmo nome, mesmo e-mail "
+                "e mesma palestra de outra linha.",
+                nivel="aviso",
+            )
         # O usuário pode ter pedido para sair enquanto o arquivo era lido.
         self._encerrar_se_pendente()
 
@@ -2551,7 +2576,12 @@ class Aplicacao(tk.Tk):
     # Ações: geração
     # ------------------------------------------------------------------
     def gerar_certificados(self) -> None:
-        """Valida os dados e dispara a geração do lote em segundo plano."""
+        """
+        Valida os dados e abre a conferência antes do lote.
+
+        Nada é gravado em `saida/` antes de o operador confirmar na janela
+        "Conferir antes de gerar" (ver `gui_revisao`).
+        """
         problema = self._validar_antes_de_gerar()
         if problema is not None:
             messagebox.showwarning("Antes de gerar", problema)
@@ -2560,6 +2590,52 @@ class Aplicacao(tk.Tk):
         participantes = self._participantes_filtrados()
         modelo = self.dados_state.get("modelo")
         if not participantes or modelo is None:
+            return
+
+        # Snapshot dos StringVars ANTES da revisão — inclui Bloco C. O mesmo
+        # modelo e a mesma configuração servem ao exemplo e ao lote.
+        config = self._configuracao_atual()
+        modelo_para_gerar = deepcopy(modelo)
+        self._reparar_assinatura_que_cobre_data(modelo_para_gerar)
+        self._aplicar_assinatura_no_modelo(modelo_para_gerar)
+
+        try:
+            image_tk = _carregar_imagetk()
+        except ImportError as erro:
+            messagebox.showerror("Pillow incompleto", str(erro))
+            return
+
+        def ao_confirmar(confirmados: list[Participante], padronizar: bool) -> None:
+            self._padronizar_nomes = padronizar
+            self._iniciar_geracao(confirmados, modelo_para_gerar, config)
+
+        JanelaRevisao(
+            self,
+            participantes,
+            modelo_para_gerar,
+            config,
+            self._padronizar_nomes,
+            ao_confirmar,
+            _criar_pasta_preview,
+            _descartar_pasta_preview,
+            image_tk,
+        )
+
+    def _iniciar_geracao(
+        self,
+        participantes: list[Participante],
+        modelo_para_gerar: Modelo,
+        config: gerador.ConfiguracaoGeracao,
+    ) -> None:
+        """
+        Dispara o lote já conferido em segundo plano.
+
+        Args:
+            participantes: Participantes confirmados na revisão.
+            modelo_para_gerar: Modelo já preparado (assinatura aplicada).
+            config: Configuração congelada no momento da revisão.
+        """
+        if self._gerando or not participantes:
             return
 
         self._gerando = True
@@ -2572,16 +2648,64 @@ class Aplicacao(tk.Tk):
         self._atualizar_estado_da_interface()
         self._log(f"Iniciando a geração de {len(participantes)} certificado(s).")
 
-        # Snapshot dos StringVars ANTES de iniciar a thread — inclui Bloco C.
-        config = self._configuracao_atual()
-        modelo_para_gerar = deepcopy(modelo)
-        self._reparar_assinatura_que_cobre_data(modelo_para_gerar)
-        self._aplicar_assinatura_no_modelo(modelo_para_gerar)
-
         self._iniciar_thread(
             lambda: self._worker_gerar(participantes, modelo_para_gerar, config),
             "gerar-certificados",
         )
+
+    def otimizar_modelo(self) -> None:
+        """Pergunta e reamostra as imagens do modelo selecionado (uma vez)."""
+        nome = self._var_modelo.get()
+        if not nome or self._otimizando or self._gerando:
+            return
+        if not messagebox.askyesno(
+            "Otimizar modelo",
+            f"Reduzir o tamanho de '{nome}'?\n\n"
+            "As imagens acima de 150 dpi são reamostradas e recomprimidas. "
+            "Se o arquivo não ficar menor, ou se a aparência mudar além do "
+            "tolerável, o original é mantido.\n\n"
+            "O original fica guardado na pasta de modelos.",
+        ):
+            return
+        self._otimizando = True
+        self._botao_otimizar_modelo.configure(state="disabled")
+        self._var_status.set(f"Otimizando {nome}...")
+
+        def trabalho() -> None:
+            try:
+                resultado = templates.otimizar_modelo(nome)
+            except Exception as erro:  # noqa: BLE001 - vira mensagem na interface
+                self.fila_eventos.put(("otimizado", None, _mensagem_de_erro(erro, "Falha ao otimizar.")))
+                return
+            self.fila_eventos.put(("otimizado", resultado, ""))
+
+        self._iniciar_thread(trabalho, "otimizar-modelo")
+
+    def _ao_otimizar_modelo(self, resultado: Any, erro: str) -> None:
+        """Mostra o antes/depois da otimização e recarrega o modelo."""
+        self._otimizando = False
+        self._botao_otimizar_modelo.configure(state="normal")
+        self._var_status.set("Pronto")
+        if resultado is None:
+            messagebox.showerror("Otimizar modelo", erro)
+            return
+        mb = 1024 * 1024
+        medidas = (
+            f"Antes: {resultado.antes / mb:.2f} MB\n"
+            f"Depois: {resultado.depois / mb:.2f} MB ({resultado.reducao:.0%} menor)\n"
+            f"Imagens reamostradas: {resultado.imagens_reamostradas}\n"
+            f"Diferença visual média: {resultado.diferenca_media:.2f} de 255"
+        )
+        if resultado.backup is None:
+            self._log(f"Modelo mantido sem mudança. {medidas.replace(chr(10), ' | ')}", nivel="aviso")
+            messagebox.showinfo("Otimizar modelo", f"O modelo foi mantido como estava.\n\n{medidas}")
+            return
+        self._log(f"Modelo otimizado. {medidas.replace(chr(10), ' | ')}", nivel="sucesso")
+        messagebox.showinfo(
+            "Otimizar modelo",
+            f"{medidas}\n\nO original foi guardado como '{Path(resultado.backup).name}'.",
+        )
+        self._recarregar_modelos()
 
     def _worker_gerar(
         self,
@@ -4953,6 +5077,9 @@ class Aplicacao(tk.Tk):
 
         elif tipo == "cancelado":
             self._ao_cancelar_geracao(evento[1])
+
+        elif tipo == "otimizado":
+            self._ao_otimizar_modelo(evento[1], evento[2])
 
         elif tipo == "log":
             # A fila aceita ("log", mensagem) e ("log", mensagem, nivel): os

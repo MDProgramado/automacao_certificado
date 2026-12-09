@@ -112,11 +112,12 @@ LINHAS_CSV = (
 )
 
 # Quantidade de linhas esperadas depois do tratamento: 5 menos a linha sem
-# e-mail, menos a duplicata.
-TOTAL_TRATADOS_ESPERADO = 3
+# e-mail. "Bruno Costa Sobrinho" divide o e-mail com "Bruno Costa", mas é
+# outra pessoa: desde a Fase 4 fica (a revisão avisa "duplicado").
+TOTAL_TRATADOS_ESPERADO = 4
 
 # Participantes confirmados na etapa 2 (Ana, João e Bruno; Carla foi
-# descartada por não ter e-mail e a duplicata do Bruno foi removida).
+# descartada por não ter e-mail e o Bruno Sobrinho não assistiu completo).
 TOTAL_PRESENTES_ESPERADO = 3
 
 # Configuração usada em todas as gerações do teste.
