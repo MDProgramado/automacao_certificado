@@ -456,7 +456,7 @@ testes antes (pule com `-PularTestes`), gera o ícone se faltar, empacota com
 Linux/macOS: `./scripts/build.sh`.
 
 O resultado é `dist/GeradorCertificados/GeradorCertificados.exe` ao lado da
-pasta `_internal/` (cerca de 160 MB no total).
+pasta `_internal/` (cerca de 200 MB no total, medido em 23/12/2026 com Python 3.13).
 
 ### A receita: `GeradorCertificados.spec`
 
@@ -477,9 +477,9 @@ grava (modelos, fontes, certificados, prévias, configurações) vai para a
 [pasta de dados do usuário](#onde-ficam-os-arquivos). As prévias usam uma
 subpasta dela, e não a pasta temporária do sistema.
 
-**Tamanho e o pandas.** pandas + numpy (com pytz e dateutil) ocupam cerca de
-46 MB dos ~160 MB. Trocar o pandas por `csv` + `openpyxl` reduziria o
-pacote em ~29%, mas exige reescrever o `src/dados.py`, que é todo apoiado
+**Tamanho e o pandas.** pandas + numpy (com tzdata) ocupam cerca de
+42 MB dos ~200 MB (pandas 3.1, numpy 2.5). Trocar o pandas por `csv` + `openpyxl` reduziria o
+pacote em ~21%, mas exige reescrever o `src/dados.py`, que é todo apoiado
 em DataFrames. Fica como sugestão para uma versão futura.
 
 ### Teste numa máquina sem Python
@@ -737,7 +737,7 @@ Listar limitações com clareza faz parte do projeto:
   O modo Teste do Google Cloud exige reautorizar a cada 7 dias.
 - A planilha é lida inteira na memória; dezenas de milhares de linhas podem
   ficar lentas.
-- O `.exe` tem ~160 MB; ~46 MB são pandas/numpy (ver
+- O `.exe` tem ~200 MB; ~42 MB são pandas/numpy (ver
   [Como construir o executável](#como-construir-o-executável)).
 Possíveis passos seguintes: botão de união em PDF único na GUI e
 numeração/QR de validação.
