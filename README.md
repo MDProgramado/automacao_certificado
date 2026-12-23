@@ -2,20 +2,24 @@
 
 > Automação desktop para emissão em lote de certificados de eventos e
 > palestras, a partir da planilha de inscritos exportada do Google Forms.
-> Uma leitura de CSV até centenas de PDFs prontos — com prévia,
-> conferência antes do lote, cancelamento e envio opcional pelo Gmail.
+> Da planilha aos PDFs prontos, com prévia, conferência antes do lote,
+> cancelamento e envio opcional pelo Gmail.
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![PyMuPDF](https://img.shields.io/badge/PDF-PyMuPDF-00447C)
 ![Plataforma](https://img.shields.io/badge/plataforma-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
 ![Status](https://img.shields.io/badge/status-em%20produção-brightgreen)
-![Testes](https://img.shields.io/badge/testes-unittest%20%2B%20smoke%20test-brightgreen)
+[![CI](https://github.com/MDProgramado/automacao_certificado/actions/workflows/ci.yml/badge.svg)](https://github.com/MDProgramado/automacao_certificado/actions/workflows/ci.yml)
+
+**Resultado real:** 50 certificados emitidos para o projeto EQD. À mão, isso levava
+cerca de 10 horas; com o programa, cerca de 5 minutos, já com o envio por e-mail.
 
 ---
 
 ## Índice
 
 - [O problema](#o-problema)
+- [Resultados](#resultados)
 - [O que o programa faz](#o-que-o-programa-faz)
 - [Destaques de engenharia](#destaques-de-engenharia)
 - [Arquitetura](#arquitetura)
@@ -43,9 +47,9 @@
 
 ## O problema
 
-Um evento acadêmico com dezenas de palestras — o projeto **Educação Química
-em Debate (EQD)**, do Instituto de Química da UFBA — recebe centenas de
-inscrições pelo Google Forms. Ao final de cada parada, alguém precisa emitir
+Um projeto de eventos acadêmicos — o **Educação Química em Debate (EQD)**,
+do Instituto de Química da UFBA — recebe as inscrições pelo Google Forms.
+Ao final de cada parada, alguém precisa emitir
 um certificado por participante, com nome, palestra, data e carga horária,
 sobre um modelo institucional.
 
@@ -56,6 +60,18 @@ salva um certificado por pessoa** — com prévia antes do lote e cancelamento
 durante.
 
 Já foi usado em produção para gerar certificados reais das paradas do EQD.
+
+---
+
+## Resultados
+
+- **50 certificados reais** emitidos para participantes do EQD.
+- **Antes:** cerca de 10 horas de trabalho à mão.
+- **Agora:** cerca de 5 minutos, já com o envio por e-mail.
+
+Testes automatizados, rodados na CI a cada PR (Linux com Python 3.10 e 3.13,
+e Windows com Python 3.13): 65 testes unitários e o teste de fumaça de 8
+etapas.
 
 ---
 
@@ -335,7 +351,7 @@ não só na cabeça de quem escreveu.
 ## Testes
 
 ```bash
-python -m unittest discover -s tests -t .   # testes unitários (tests/test_*.py)
+python -m unittest discover -s tests -t .   # 65 testes unitários (tests/test_*.py)
 python -m tests.smoke_test                  # fluxo inteiro, 8 etapas, exit 0/1
 ```
 
@@ -384,8 +400,8 @@ nomes e e-mails dos testes são fictícios.
 ## Início rápido
 
 ```bash
-git clone <url-do-repositorio>
-cd gerador-certificados
+git clone https://github.com/MDProgramado/automacao_certificado.git
+cd automacao_certificado
 
 python -m venv .venv
 
@@ -666,13 +682,14 @@ variável de ambiente `GERADOR_CERTIFICADOS_DADOS` (é o que os testes fazem).
 ## Estrutura do projeto
 
 ```
-gerador-certificados/
+automacao_certificado/
 ├── main.py                  # entrada: logging, pastas, erros, exit codes
 ├── GeradorCertificados.spec # receita do PyInstaller (--onedir)
 ├── requirements.txt         # deps de runtime, com o "porquê" de cada uma
 ├── requirements-dev.txt     # PyInstaller — só para empacotar
 ├── calibrar_eqd.py          # calibra o JSON do modelo EQD no PDF real
 ├── .gitignore               # build/, dist/, dados locais, assets gerados
+├── .github/workflows/ci.yml # testes no Linux e no Windows a cada PR
 ├── scripts/
 │   ├── build.ps1            # build Windows: testes + PyInstaller + cópias
 │   ├── build.bat            # build Windows (mesmo .spec)
@@ -722,11 +739,7 @@ Listar limitações com clareza faz parte do projeto:
   ficar lentas.
 - O `.exe` tem ~160 MB; ~46 MB são pandas/numpy (ver
   [Como construir o executável](#como-construir-o-executável)).
-- Não há CI configurado (o smoke test já roda com exit code pronto para
-  GitHub Actions).
-
-Possíveis passos seguintes: workflow de CI rodando `python -m
-tests.smoke_test`, botão de união em PDF único na GUI, envio por e-mail e
+Possíveis passos seguintes: botão de união em PDF único na GUI e
 numeração/QR de validação.
 
 ---
